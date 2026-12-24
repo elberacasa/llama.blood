@@ -134,10 +134,11 @@ Measured head-to-head on **Apple M5 Max** (macOS arm64, Blood `v0.0.22`, `llama.
 
 ## Quickstart
 
-Install [Blood](https://github.com/anomalyco/blood) (`v0.0.22`), then build the native release binary:
+Install [Blood](https://github.com/anomalyco/blood) (`v0.0.22`), fetch locked workspace dependencies, and build the native release binary:
 
 ```sh
 git clone https://github.com/elberacasa/llama.blood && cd llama.blood
+blood pkg fetch
 blood build llama.cli.main --lto thin --opt 3 -o target/llama-blood
 ```
 
@@ -186,6 +187,13 @@ To rebuild `web/llama.wasm` from source (requires LLVM Clang with `wasm32` + `wa
 ```sh
 ./scripts/gate.sh --build-wasm
 ```
+
+---
+
+## Scope & Transparency
+
+- **Supported today:** Dense decoder transformers (`Llama 2/3/3.2`, `Qwen2/2.5`, `Qwen3`, `SmolLM2`, `Mistral`) across 9 GGML quant formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), multi-core CPU SIMD, freestanding zero-import `wasm32`, JSON Schema / Regex constrained decoding, lossless `--draft` speculative decoding, and single-slot local OpenAI HTTP/1.1 + SSE `serve`.
+- **Not yet in scope:** GPU backends (Metal/CUDA/WebGPU), MoE / Gemma / Phi / Vision architectures, `Q2_K`/`Q3_K`/`IQ*` quants, and multi-tenant continuous batching. Blood itself is currently pre-alpha (`v0.0.22`).
 
 ---
 

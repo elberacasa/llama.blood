@@ -594,3 +594,73 @@ test "config validates head divisibility and even rope_dim" {
     let bad_rope = try ModelConfig.from_gguf(w2.into_vec().view_of(), 0)
     assert bad_rope is .Err(.InvalidConfig { .. })
 }
+
+test "adversarial GGUF inputs fail with typed errors instead of trapping" {
+    // 1. Empty, tiny, and garbage magic buffers
+    let empty: [u8] = []
+    assert (try ModelConfig.from_gguf(empty, 64)) is .Err(.InvalidGguf { .. })
+    let garbage: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4]
+    assert (try ModelConfig.from_gguf(garbage, 64)) is .Err(.InvalidGguf { .. })
+
+    // 2. Unsupported architecture
+    let w_arch = std.bytes.Writer.new()
+    w_arch.push_u32_le(gguf.MAGIC_LE)
+    w_arch.push_u32_le(3)
+    w_arch.push_u64_le(0)
+    w_arch.push_u64_le(1)
+    push_kv_str(mut w_arch, "general.architecture", "gemma2")
+    pad_writer_32(mut w_arch)
+    assert (try ModelConfig.from_gguf(w_arch.into_vec().view_of(), 64)) == .Err(.UnsupportedArch { arch: "gemma2" })
+
+    // 3. Absurdly large n_layers (OOM-bomb protection)
+    let w_oom = std.bytes.Writer.new()
+    w_oom.push_u32_le(gguf.MAGIC_LE)
+    w_oom.push_u32_le(3)
+    w_oom.push_u64_le(0)
+    w_oom.push_u64_le(7)
+    push_kv_str(mut w_oom, "general.architecture", "llama")
+    push_kv_u32(mut w_oom, "llama.block_count", 999_999)
+    push_kv_u32(mut w_oom, "llama.embedding_length", 32)
+    push_kv_u32(mut w_oom, "llama.attention.head_count", 4)
+    push_kv_u32(mut w_oom, "llama.feed_forward_length", 64)
+    push_kv_u32(mut w_oom, "llama.vocab_size", 8)
+    push_kv_u32(mut w_oom, "llama.context_length", 16)
+    pad_writer_32(mut w_oom)
+    assert (try ModelConfig.from_gguf(w_oom.into_vec().view_of(), 64)) is .Err(.InvalidConfig { .. })
+
+    // 4. Truncated tensor payload on an otherwise valid model
+    let valid = build_custom_gguf("llama", .None, .None, false, .None)
+    let trunc = valid.view_of()[0..valid.len() - 64]
+    let trunc_res = try {
+        let cfg_t = ModelConfig.from_gguf(trunc, 64)?
+        let _ = ModelWeights.from_gguf(trunc, mut cfg_t)?
+    }
+    assert trunc_res is .Err(.InvalidGguf { .. })
+
+    // 5. Unaligned Q4_K column count (exp_cols = 32, not divisible by 256)
+    let w_align = std.bytes.Writer.new()
+    w_align.push_u32_le(gguf.MAGIC_LE)
+    w_align.push_u32_le(3)
+    w_align.push_u64_le(1)
+    w_align.push_u64_le(7)
+    push_kv_str(mut w_align, "general.architecture", "llama")
+    push_kv_u32(mut w_align, "llama.block_count", 1)
+    push_kv_u32(mut w_align, "llama.embedding_length", 32)
+    push_kv_u32(mut w_align, "llama.attention.head_count", 4)
+    push_kv_u32(mut w_align, "llama.feed_forward_length", 64)
+    push_kv_u32(mut w_align, "llama.vocab_size", 8)
+    push_kv_u32(mut w_align, "llama.context_length", 16)
+    push_gguf_str(mut w_align, "token_embd.weight")
+    w_align.push_u32_le(2)
+    w_align.push_u64_le(32)
+    w_align.push_u64_le(8)
+    w_align.push_u32_le(12) // Q4_K (requires cols % 256 == 0)
+    w_align.push_u64_le(0)
+    pad_writer_32(mut w_align)
+    let raw_al = w_align.into_vec()
+    let align_res = try {
+        let cfg_al = ModelConfig.from_gguf(raw_al.view_of(), 64)?
+        let _ = ModelWeights.from_gguf(raw_al.view_of(), mut cfg_al)?
+    }
+    assert align_res is .Err(.ShapeMismatch { .. }) || align_res is .Err(.InvalidGguf { .. })
+}

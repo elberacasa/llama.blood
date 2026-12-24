@@ -34,16 +34,16 @@ for m in \
   fi
 done
 
-if [ -f "$ROOT/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf" ]; then
+if [ -f "$ROOT/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
   banner "3. Grammar-Guided Sparse lm_head — JSON Schema FASTER Than Unconstrained!"
   SCHEMA='{"type":"object","properties":{"action":{"enum":["deploy","rollback","scale","inspect"]},"target":{"enum":["prod-us","prod-eu","staging"]},"replicas":{"type":"integer"},"dry_run":{"type":"boolean"},"priority":{"enum":["low","normal","high","critical"]},"verified":{"type":"boolean"}},"required":["action","target","replicas","dry_run","priority","verified"],"additionalProperties":false}'
   PROMPT='Scale prod-us to 12 replicas with high priority, not a dry run, already verified.'
-  echo ">>> Unconstrained Llama-3.2-1B (128,256 vocab dense lm_head):"
-  "$BIN" run "$ROOT/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf" --chat \
-    --system "Return ONLY compact JSON." -p "$PROMPT" -n 48 --greedy --stats -t "$THREADS" >/dev/null
-  echo ">>> JSON Schema Constrained Llama-3.2-1B (sparse lm_head + inverted byte index):"
-  "$BIN" run "$ROOT/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf" --chat \
-    --system "Return ONLY compact JSON." -p "$PROMPT" --json-schema "$SCHEMA" -n 48 --greedy --stats -t "$THREADS"
+  echo ">>> Unconstrained Qwen2.5-0.5B (151,936 vocab dense lm_head):"
+  "$BIN" run "$ROOT/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" --chat \
+    --system "Return ONLY compact JSON." -p "$PROMPT" -n 64 --greedy --stats -t "$THREADS" >/dev/null
+  echo ">>> JSON Schema Constrained Qwen2.5-0.5B (sparse lm_head + inverted byte index):"
+  "$BIN" run "$ROOT/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" --chat \
+    --system "Return ONLY compact JSON." -p "$PROMPT" --json-schema "$SCHEMA" -n 64 --greedy --stats -t "$THREADS"
 fi
 
 if [ -f "$ROOT/models/SmolLM2-1.7B-Instruct-Q4_K_M.gguf" ] && [ -f "$ROOT/models/SmolLM2-135M-Instruct-Q8_0.gguf" ]; then
@@ -56,6 +56,8 @@ if [ -f "$ROOT/models/SmolLM2-1.7B-Instruct-Q4_K_M.gguf" ] && [ -f "$ROOT/models
     --draft "$ROOT/models/SmolLM2-135M-Instruct-Q8_0.gguf" --draft-tokens 3 \
     --chat -p "$CODE_PROMPT" -n 128 --greedy --stats -t "$THREADS" > /tmp/llama_demo_spec.txt
   diff -u /tmp/llama_demo_target.txt /tmp/llama_demo_spec.txt && echo "✓ Verified: 100% BYTE-FOR-BYTE IDENTICAL output (0 decode heap allocations)!"
+  echo "--- Generated output excerpt ---"
+  head -n 14 /tmp/llama_demo_spec.txt
   rm -f /tmp/llama_demo_target.txt /tmp/llama_demo_spec.txt
 
   echo ""

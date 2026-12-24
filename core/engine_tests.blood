@@ -352,3 +352,36 @@ test "grammar-guided sparse lm_head matches dense mask_logits bit-for-bit" {
     }
     assert sess_s.lm_head_rows_skipped > 0
 }
+
+test "Session handles context-full and invalid-token boundaries gracefully without trapping" {
+    let buf = build_json_vocab_gguf(32, 1, 6)
+    let sess = Session.from_gguf(buf, 6, SamplerConfig.greedy())?
+
+    provide { Compute.Serial } {
+        // Out-of-range token ID fails cleanly with InvalidToken
+        let bad_toks: [u32; 1] = [999]
+        assert (try sess.prefill_tokens(buf, bad_toks)) == .Err(.InvalidToken { id: 999 })
+
+        // Prompt exceeding max_seq_len fails cleanly with ContextFull
+        let too_long: [u32; 7] = [1, 2, 3, 4, 5, 6, 7]
+        assert (try sess.prefill_tokens(buf, too_long)) == .Err(.ContextFull { max_seq_len: 6 })
+
+        // Valid prefill up to ctx - 1, then step until Stop(.ContextFull)
+        let ok_prompt: [u32; 4] = [12, 13, 12, 13]
+        assert sess.prefill_tokens(buf, ok_prompt)? == 4
+        let hit_full = false
+        for _ in 0..8u64 {
+            match sess.step_id(buf)? {
+                .Emit { .. } => (),
+                .Stop { reason } => {
+                    if reason == .ContextFull {
+                        hit_full = true
+                        break
+                    }
+                }
+            }
+        }
+        assert hit_full
+        assert sess.pos == 6
+    }
+}

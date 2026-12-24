@@ -7,9 +7,24 @@ on:
 
 jobs:
   gate:
-    runs-on: macos-15
+    name: Gate (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
 
       - name: Install Blood v0.0.22
         run: |
@@ -17,5 +32,15 @@ jobs:
           sh install.sh --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
+      - name: Fetch locked workspace dependencies
+        run: blood pkg fetch
+
       - name: Run full verification gate
         run: sh scripts/gate.sh
+
+      - name: Build & smoke-test release CLI binary
+        run: |
+          mkdir -p target
+          blood build llama.cli.main --lto thin --opt 3 -o target/llama-blood
+          ./target/llama-blood --version
+          ./target/llama-blood --help >/dev/null

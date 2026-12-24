@@ -23,11 +23,11 @@ mkdir -p target
 
 PROMPT="The capital of France is"
 echo "==> [1/3] Greedy 32-token parity gate ($MODEL)"
-OUT_BLOOD=$(BLOOD_THREADS="$THREADS" ./target/llama-blood run "$MODEL" --greedy -n 32 -p "$PROMPT")
+OUT_BLOOD=$(./target/llama-blood run "$MODEL" --greedy -n 32 -t "$THREADS" -p "$PROMPT")
 echo "  llama.blood: $OUT_BLOOD"
 
 if command -v llama-completion >/dev/null 2>&1; then
-    OUT_CPP=$(llama-completion -m "$MODEL" -ngl 0 --temp 0 --repeat-penalty 1.0 -n 32 \
+    OUT_CPP=$(llama-completion -m "$MODEL" -ngl 0 --temp 0 --repeat-penalty 1.0 -n 32 -t "$THREADS" \
         --no-display-prompt -no-cnv -p "$PROMPT" </dev/null 2>/dev/null)
     echo "  llama.cpp  : $OUT_CPP"
     if [ "$OUT_BLOOD" != "$OUT_CPP" ]; then
@@ -41,7 +41,7 @@ fi
 
 echo "==> [2/3] llama.blood bench (serial 1T + parallel ${THREADS}T)"
 ./target/llama-blood bench "$MODEL" --prompt-len 64 --gen-len 128 --serial
-BLOOD_THREADS="$THREADS" ./target/llama-blood bench "$MODEL" --prompt-len 64 --gen-len 128
+./target/llama-blood bench "$MODEL" --prompt-len 64 --gen-len 128 -t "$THREADS"
 
 if command -v llama-bench >/dev/null 2>&1; then
     echo "==> [3/3] llama-bench CPU rival (-ngl 0, 1T & ${THREADS}T)"

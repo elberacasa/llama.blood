@@ -2,7 +2,7 @@
 // Zero host imports, zero unsafe, zero framework dependencies.
 
 const CACHE_NAME = 'llama-blood-models-v1';
-const FALLBACK_GZIP_BYTES = 146846;
+const FALLBACK_GZIP_BYTES = 146937;
 const OUT_BUF_CAP = 8192;
 const STREAM_SCRATCH_BYTES = 2 * 1024 * 1024;
 const FILE_SLICE_BYTES = 4 * 1024 * 1024;

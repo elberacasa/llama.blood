@@ -19,7 +19,12 @@ priv fn resolve_tensor(
     if ti.dims[0] != exp_cols || ti.dims[1] != exp_rows || ti.dims[2] != 1 || ti.dims[3] != 1 {
         fail .ShapeMismatch { tensor: name.clone() }
     }
-    let expected_bytes = quant.row_bytes(exp_cols) * exp_rows
+    if exp_cols % quant.block_elems() != 0 {
+        fail .ShapeMismatch { tensor: name.clone() }
+    }
+    let expected_bytes = quant.row_bytes(exp_cols).checked_mul(exp_rows) catch {
+        std.Overflow {} => fail .ShapeMismatch { tensor: name.clone() }
+    }
     if ti.byte_len != expected_bytes {
         fail .ShapeMismatch { tensor: name.clone() }
     }

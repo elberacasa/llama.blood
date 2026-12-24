@@ -137,30 +137,30 @@ pub fn ModelConfig.from_gguf(data: [u8], max_seq_cap: u64) -> ModelConfig fails 
         fail .MissingKey { key: move k_ff }
     }
 
-    if n_layers == 0 {
-        fail .InvalidConfig { detail: "n_layers must be > 0" }
+    if n_layers == 0 || n_layers > 1024 {
+        fail .InvalidConfig { detail: "n_layers must be in 1..=1024" }
     }
-    if n_embd == 0 {
-        fail .InvalidConfig { detail: "n_embd must be > 0" }
+    if n_embd == 0 || n_embd > 131_072 {
+        fail .InvalidConfig { detail: "n_embd must be in 1..=131072" }
     }
-    if n_heads == 0 {
-        fail .InvalidConfig { detail: "n_heads must be > 0" }
+    if n_heads == 0 || n_heads > 1024 {
+        fail .InvalidConfig { detail: "n_heads must be in 1..=1024" }
     }
-    if n_ff == 0 {
-        fail .InvalidConfig { detail: "n_ff must be > 0" }
+    if n_ff == 0 || n_ff > 524_288 {
+        fail .InvalidConfig { detail: "n_ff must be in 1..=524288" }
     }
 
     let n_kv_heads = opt_kv_heads ?? n_heads
-    if n_kv_heads == 0 {
-        fail .InvalidConfig { detail: "n_kv_heads must be > 0" }
+    if n_kv_heads == 0 || n_kv_heads > n_heads {
+        fail .InvalidConfig { detail: "n_kv_heads must be in 1..=n_heads" }
     }
     if n_heads % n_kv_heads != 0 {
         fail .InvalidConfig { detail: "n_heads must be divisible by n_kv_heads" }
     }
 
     let head_dim = opt_key_len ?? (n_embd / n_heads)
-    if head_dim == 0 {
-        fail .InvalidConfig { detail: "head_dim must be > 0" }
+    if head_dim == 0 || head_dim > 4096 {
+        fail .InvalidConfig { detail: "head_dim must be in 1..=4096" }
     }
 
     let q_dim = n_heads.checked_mul(head_dim) catch {
@@ -204,8 +204,8 @@ pub fn ModelConfig.from_gguf(data: [u8], max_seq_cap: u64) -> ModelConfig fails 
     } else {
         0
     }
-    if n_vocab == 0 {
-        fail .InvalidConfig { detail: "n_vocab must be > 0" }
+    if n_vocab == 0 || n_vocab > 2_097_152 {
+        fail .InvalidConfig { detail: "n_vocab must be in 1..=2097152" }
     }
 
     ModelConfig {
