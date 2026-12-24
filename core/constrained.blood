@@ -1,0 +1,2037 @@
+/// Pure-Blood, zero-FFI, zero-decode-allocation constrained decoding engine.
+///
+/// Supports JSON Schema (`ConstraintKind.JsonSchema`) via a deterministic byte-level pushdown
+/// automaton and regular expressions (`ConstraintKind.Regex`) via a precomputed-closure Thompson
+/// bitset NFA. Compiles unchanged with `caps: []` on native CPU and freestanding `wasm32`.
+namespace llama.core
+
+/// Invalid or closed grammar engine handle/state (`BG_ERR_HANDLE`).
+priv const GRAMMAR_ERR_HANDLE: i32 = -1
+
+/// Invalid arguments or malformed vocabulary CSR (`BG_ERR_ARGS`).
+priv const GRAMMAR_ERR_ARGS: i32 = -3
+
+/// Invalid JSON Schema or regex syntax (`BG_ERR_INVALID`).
+priv const GRAMMAR_ERR_INVALID: i32 = -4
+
+/// Exceeded fixed compile/runtime safety limit (`BG_ERR_LIMIT`).
+priv const GRAMMAR_ERR_LIMIT: i32 = -5
+
+/// Token rejected by the active grammar constraint (`BG_ERR_REJECTED`).
+priv const GRAMMAR_ERR_REJECTED: i32 = -7
+
+/// Maximum NFA states in a compiled regex (`4 * 64 = 256` bits).
+priv const MAX_REGEX_STATES: u64 = 256
+
+/// Maximum group nesting depth while parsing a regex pattern.
+priv const MAX_REGEX_DEPTH: u64 = 32
+
+/// Sentinel indicating no outgoing NFA transition.
+priv const RX_NONE: u16 = 0xffff
+
+priv const RX_MATCH: u8 = 0
+priv const RX_SPLIT: u8 = 1
+priv const RX_BYTE: u8 = 2
+priv const RX_CLASS: u8 = 3
+
+/// Maximum JSON Schema nesting depth in the PDA frame stack.
+priv const MAX_SCHEMA_DEPTH: u64 = 32
+
+/// Maximum compiled JSON Schema nodes.
+priv const MAX_SCHEMA_NODES: u64 = 512
+
+/// Maximum declared properties per object or literals per enum (`u64` bitmask width).
+priv const MAX_SCHEMA_SLOTS: u64 = 64
+
+/// Sentinel indicating no schema (e.g. closed `additionalProperties: false`).
+priv const NO_SCHEMA: u16 = 0xffff
+
+/// Sentinel indicating an unknown/additional object property.
+priv const PROP_EXTRA: u16 = 0xffff
+
+/// Reserved built-in schema node IDs (`Any`, open `Any` object, open `Any` array).
+priv const SCHEMA_ANY_ID: u16 = 0
+priv const SCHEMA_ANY_OBJ_ID: u16 = 1
+priv const SCHEMA_ANY_ARR_ID: u16 = 2
+
+// SchemaNode kinds.
+priv const SK_ANY: u8 = 0
+priv const SK_NULL: u8 = 1
+priv const SK_BOOL: u8 = 2
+priv const SK_INT: u8 = 3
+priv const SK_NUM: u8 = 4
+priv const SK_STR: u8 = 5
+priv const SK_ARRAY: u8 = 6
+priv const SK_OBJECT: u8 = 7
+priv const SK_ENUM: u8 = 8
+
+// SchemaFrame phases.
+priv const PH_VAL_START: u8 = 0
+priv const PH_NULL: u8 = 1
+priv const PH_BOOL_T: u8 = 2
+priv const PH_BOOL_F: u8 = 3
+priv const PH_INT: u8 = 4
+priv const PH_NUM: u8 = 5
+priv const PH_STR: u8 = 6
+priv const PH_ENUM: u8 = 7
+priv const PH_ARR_START: u8 = 8
+priv const PH_ARR_AFTER: u8 = 9
+priv const PH_OBJ_START: u8 = 10
+priv const PH_OBJ_KEY_ONLY: u8 = 11
+priv const PH_OBJ_KEY: u8 = 12
+priv const PH_OBJ_COLON: u8 = 13
+priv const PH_OBJ_AFTER: u8 = 14
+
+// Integer sub-states.
+priv const INT_SIGN: u8 = 0
+priv const INT_ZERO: u8 = 1
+priv const INT_DIG: u8 = 2
+
+// Number sub-states.
+priv const NUM_SIGN: u8 = 0
+priv const NUM_ZERO: u8 = 1
+priv const NUM_INT: u8 = 2
+priv const NUM_DOT: u8 = 3
+priv const NUM_FRAC: u8 = 4
+priv const NUM_EXP: u8 = 5
+priv const NUM_EXP_SIGN: u8 = 6
+priv const NUM_EXP_DIG: u8 = 7
+
+// JSON string + UTF-8 sub-states.
+priv const STR_BODY: u8 = 0
+priv const STR_ESC: u8 = 1
+priv const STR_U4: u8 = 2
+priv const STR_U3: u8 = 3
+priv const STR_U2: u8 = 4
+priv const STR_U1: u8 = 5
+priv const STR_UTF8_1: u8 = 6
+priv const STR_UTF8_2: u8 = 7
+priv const STR_UTF8_3: u8 = 8
+priv const STR_UTF8_E0: u8 = 9
+priv const STR_UTF8_ED: u8 = 10
+priv const STR_UTF8_F0: u8 = 11
+priv const STR_UTF8_F4: u8 = 12
+priv const STR_DONE: u8 = 13
+priv const STR_ERR: u8 = 14
+
+/// Supported grammar specification formats for constrained decoding.
+@derive(Copy, Eq, Show)
+pub enum ConstraintKind {
+    JsonSchema,
+    Regex,
+}
+
+// ============================================================================
+// 256-Bit Byte Bitmap Helpers
+// ============================================================================
+
+@inline
+priv fn bm_empty() -> [u64; 4] {
+    [0, 0, 0, 0]
+}
+
+@inline
+priv fn bm_set(mut bm: [u64; 4], b: u8) {
+    let w: u64 = (b >> 6).to_u64()
+    bm[w] |= 1u64 << (b & 63).to_u64()
+}
+
+@inline
+priv fn bm_has(bm: [u64; 4], b: u8) -> bool {
+    let w: u64 = (b >> 6).to_u64()
+    (bm[w] & (1u64 << (b & 63).to_u64())) != 0
+}
+
+priv fn bm_set_range(mut bm: [u64; 4], lo: u8, hi: u8) {
+    for c in lo.to_u64()..=hi.to_u64() {
+        bm_set(mut bm, c.to_u8())
+    }
+}
+
+priv fn bm_invert(mut bm: [u64; 4]) {
+    for i in 0..4 {
+        bm[i] = ~bm[i]
+    }
+}
+
+@inline
+priv fn bm_or_into(mut dst: [u64; 4], src: [u64; 4]) {
+    dst[0] |= src[0]
+    dst[1] |= src[1]
+    dst[2] |= src[2]
+    dst[3] |= src[3]
+}
+
+@inline
+priv fn bm_is_empty(bm: [u64; 4]) -> bool {
+    (bm[0] | bm[1] | bm[2] | bm[3]) == 0
+}
+
+@inline
+priv fn mask_of_n(n: u16) -> u64 {
+    if n == 0 {
+        0
+    } else if n >= 64 {
+        std.u64.MAX
+    } else {
+        (1u64 << n.to_u64()) - 1
+    }
+}
+
+// ============================================================================
+// Thompson Bitset NFA for `ConstraintKind.Regex`
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct ByteClass {
+    bits: [u64; 4],
+}
+
+@derive(Copy, Eq)
+priv struct RegexNode {
+    kind: u8,
+    byte: u8,
+    out1: u16,
+    out2: u16,
+    class_idx: u16,
+}
+
+@derive(Copy, Eq)
+priv struct RegexState {
+    bits: [u64; 4],
+}
+
+priv struct RegexCompiled {
+    nodes: Vec<RegexNode>,
+    classes: Vec<ByteClass>,
+    eps: Vec<RegexState>,
+    start: RegexState,
+    match_state: u16,
+}
+
+priv struct RegexBuilder {
+    nodes: Vec<RegexNode>,
+    classes: Vec<ByteClass>,
+}
+
+priv fn empty_regex_compiled() -> RegexCompiled {
+    RegexCompiled {
+        nodes: [],
+        classes: [],
+        eps: [],
+        start: RegexState { bits: bm_empty() },
+        match_state: RX_NONE,
+    }
+}
+
+priv fn rx_add_node(mut b: RegexBuilder, node: RegexNode) -> u16 fails { Error } {
+    if b.nodes.len() >= MAX_REGEX_STATES {
+        fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+    }
+    let id: u16 = b.nodes.len().to_u16()
+    b.nodes.push(node)
+    id
+}
+
+priv fn rx_add_eps(mut b: RegexBuilder) -> u16 fails { Error } {
+    rx_add_node(mut b, RegexNode {
+        kind: RX_SPLIT,
+        byte: 0,
+        out1: RX_NONE,
+        out2: RX_NONE,
+        class_idx: 0,
+    })?
+}
+
+priv fn rx_add_split(mut b: RegexBuilder, out1: u16, out2: u16) -> u16 fails { Error } {
+    rx_add_node(mut b, RegexNode {
+        kind: RX_SPLIT,
+        byte: 0,
+        out1,
+        out2,
+        class_idx: 0,
+    })?
+}
+
+priv fn rx_add_class(mut b: RegexBuilder, bits: [u64; 4]) -> u16 {
+    let idx: u16 = b.classes.len().to_u16()
+    b.classes.push(ByteClass { bits })
+    idx
+}
+
+priv fn rx_set_shorthand(mut bm: [u64; 4], ch: u8) -> bool {
+    if ch == 'd' {
+        bm_set_range(mut bm, '0', '9')
+        true
+    } else if ch == 'D' {
+        let tmp: [u64; 4] = bm_empty()
+        bm_set_range(mut tmp, '0', '9')
+        bm_invert(mut tmp)
+        bm_or_into(mut bm, tmp)
+        true
+    } else if ch == 'w' {
+        bm_set_range(mut bm, '0', '9')
+        bm_set_range(mut bm, 'A', 'Z')
+        bm_set_range(mut bm, 'a', 'z')
+        bm_set(mut bm, '_')
+        true
+    } else if ch == 'W' {
+        let tmp: [u64; 4] = bm_empty()
+        bm_set_range(mut tmp, '0', '9')
+        bm_set_range(mut tmp, 'A', 'Z')
+        bm_set_range(mut tmp, 'a', 'z')
+        bm_set(mut tmp, '_')
+        bm_invert(mut tmp)
+        bm_or_into(mut bm, tmp)
+        true
+    } else if ch == 's' {
+        bm_set(mut bm, ' ')
+        bm_set(mut bm, '\t')
+        bm_set(mut bm, '\n')
+        bm_set(mut bm, '\r')
+        true
+    } else if ch == 'S' {
+        let tmp: [u64; 4] = bm_empty()
+        bm_set(mut tmp, ' ')
+        bm_set(mut tmp, '\t')
+        bm_set(mut tmp, '\n')
+        bm_set(mut tmp, '\r')
+        bm_invert(mut tmp)
+        bm_or_into(mut bm, tmp)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn rx_escape_byte(ch: u8) -> u8 {
+    if ch == 'n' {
+        '\n'
+    } else if ch == 't' {
+        '\t'
+    } else if ch == 'r' {
+        '\r'
+    } else {
+        ch
+    }
+}
+
+priv fn rx_parse_class(src: [u8], mut pos: u64, mut b: RegexBuilder) -> (u16, u16) fails { Error } {
+    pos += 1
+    let negated: bool = false
+    if pos < src.len() && src[pos] == '^' {
+        negated = true
+        pos += 1
+    }
+    let bm: [u64; 4] = bm_empty()
+    let first: bool = true
+    let closed: bool = false
+    while pos < src.len() {
+        let c: u8 = src[pos]
+        if c == ']' && !first {
+            pos += 1
+            closed = true
+            break
+        }
+        first = false
+        let is_single: bool = false
+        let single_val: u8 = 0
+        if c == '\\' {
+            pos += 1
+            if pos >= src.len() {
+                fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+            }
+            let esc: u8 = src[pos]
+            pos += 1
+            if !rx_set_shorthand(mut bm, esc) {
+                single_val = rx_escape_byte(esc)
+                is_single = true
+            }
+        } else {
+            single_val = c
+            is_single = true
+            pos += 1
+        }
+        if is_single {
+            if pos + 1 < src.len() && src[pos] == '-' && src[pos + 1] != ']' {
+                pos += 1
+                let hi_byte: u8 = src[pos]
+                let hi: u8 = if hi_byte == '\\' {
+                    pos += 1
+                    if pos >= src.len() {
+                        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+                    }
+                    let e2: u8 = src[pos]
+                    pos += 1
+                    let dummy: [u64; 4] = bm_empty()
+                    if rx_set_shorthand(mut dummy, e2) {
+                        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+                    }
+                    rx_escape_byte(e2)
+                } else {
+                    pos += 1
+                    hi_byte
+                }
+                if hi < single_val {
+                    fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+                }
+                bm_set_range(mut bm, single_val, hi)
+            } else {
+                bm_set(mut bm, single_val)
+            }
+        }
+    }
+    if !closed {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    if negated {
+        bm_invert(mut bm)
+    }
+    let cid: u16 = rx_add_class(mut b, bm)
+    let exit: u16 = rx_add_eps(mut b)?
+    let entry: u16 = rx_add_node(mut b, RegexNode {
+        kind: RX_CLASS,
+        byte: 0,
+        out1: exit,
+        out2: RX_NONE,
+        class_idx: cid,
+    })?
+    (entry, exit)
+}
+
+priv fn rx_parse_atom(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    if pos >= src.len() {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    let c: u8 = src[pos]
+    if c == '(' {
+        if depth >= MAX_REGEX_DEPTH {
+            fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+        }
+        pos += 1
+        let inner: (u16, u16) = rx_parse_alt(src, mut pos, mut b, depth + 1)?
+        if pos >= src.len() || src[pos] != ')' {
+            fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+        }
+        pos += 1
+        inner
+    } else if c == '[' {
+        rx_parse_class(src, mut pos, mut b)?
+    } else if c == '.' {
+        pos += 1
+        let bm: [u64; 4] = bm_empty()
+        bm_set(mut bm, '\n')
+        bm_invert(mut bm)
+        let cid: u16 = rx_add_class(mut b, bm)
+        let exit: u16 = rx_add_eps(mut b)?
+        let entry: u16 = rx_add_node(mut b, RegexNode {
+            kind: RX_CLASS,
+            byte: 0,
+            out1: exit,
+            out2: RX_NONE,
+            class_idx: cid,
+        })?
+        (entry, exit)
+    } else if c == '\\' {
+        pos += 1
+        if pos >= src.len() {
+            fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+        }
+        let esc: u8 = src[pos]
+        pos += 1
+        let bm: [u64; 4] = bm_empty()
+        if rx_set_shorthand(mut bm, esc) {
+            let cid: u16 = rx_add_class(mut b, bm)
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_node(mut b, RegexNode {
+                kind: RX_CLASS,
+                byte: 0,
+                out1: exit,
+                out2: RX_NONE,
+                class_idx: cid,
+            })?
+            (entry, exit)
+        } else {
+            let lit: u8 = rx_escape_byte(esc)
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_node(mut b, RegexNode {
+                kind: RX_BYTE,
+                byte: lit,
+                out1: exit,
+                out2: RX_NONE,
+                class_idx: 0,
+            })?
+            (entry, exit)
+        }
+    } else if c == '^' || c == '$' {
+        // Whole-string matching is implicitly anchored; allow `^`/`$` at outer boundaries.
+        pos += 1
+        let e: u16 = rx_add_eps(mut b)?
+        (e, e)
+    } else if c == '*' || c == '+' || c == '?' || c == ')' || c == '|' {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    } else {
+        pos += 1
+        let exit: u16 = rx_add_eps(mut b)?
+        let entry: u16 = rx_add_node(mut b, RegexNode {
+            kind: RX_BYTE,
+            byte: c,
+            out1: exit,
+            out2: RX_NONE,
+            class_idx: 0,
+        })?
+        (entry, exit)
+    }
+}
+
+priv fn rx_parse_quant(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    let frag: (u16, u16) = rx_parse_atom(src, mut pos, mut b, depth)?
+    while pos < src.len() {
+        let q: u8 = src[pos]
+        if q == '*' {
+            pos += 1
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_split(mut b, frag.0, exit)?
+            b.nodes[frag.1.to_u64()].out1 = frag.0
+            b.nodes[frag.1.to_u64()].out2 = exit
+            frag = (entry, exit)
+        } else if q == '+' {
+            pos += 1
+            let exit: u16 = rx_add_eps(mut b)?
+            b.nodes[frag.1.to_u64()].out1 = frag.0
+            b.nodes[frag.1.to_u64()].out2 = exit
+            frag = (frag.0, exit)
+        } else if q == '?' {
+            pos += 1
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_split(mut b, frag.0, exit)?
+            b.nodes[frag.1.to_u64()].out1 = exit
+            frag = (entry, exit)
+        } else {
+            break
+        }
+    }
+    frag
+}
+
+priv fn rx_parse_concat(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    if pos >= src.len() || src[pos] == '|' || src[pos] == ')' {
+        let e: u16 = rx_add_eps(mut b)?
+        return (e, e)
+    }
+    let cur: (u16, u16) = rx_parse_quant(src, mut pos, mut b, depth)?
+    while pos < src.len() && src[pos] != '|' && src[pos] != ')' {
+        let nxt: (u16, u16) = rx_parse_quant(src, mut pos, mut b, depth)?
+        b.nodes[cur.1.to_u64()].out1 = nxt.0
+        cur = (cur.0, nxt.1)
+    }
+    cur
+}
+
+priv fn rx_parse_alt(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    let cur: (u16, u16) = rx_parse_concat(src, mut pos, mut b, depth)?
+    while pos < src.len() && src[pos] == '|' {
+        pos += 1
+        let rhs: (u16, u16) = rx_parse_concat(src, mut pos, mut b, depth)?
+        let entry: u16 = rx_add_split(mut b, cur.0, rhs.0)?
+        let exit: u16 = rx_add_eps(mut b)?
+        b.nodes[cur.1.to_u64()].out1 = exit
+        b.nodes[rhs.1.to_u64()].out1 = exit
+        cur = (entry, exit)
+    }
+    cur
+}
+
+@inline
+priv fn rx_state_set(mut st: RegexState, idx: u16) {
+    let u: u64 = idx.to_u64()
+    st.bits[u >> 6] |= 1u64 << (u & 63)
+}
+
+@inline
+priv fn rx_state_has(st: RegexState, idx: u16) -> bool {
+    let u: u64 = idx.to_u64()
+    (st.bits[u >> 6] & (1u64 << (u & 63))) != 0
+}
+
+priv fn compile_regex(pattern: [u8]) -> RegexCompiled fails { Error } {
+    if pattern.len() == 0 {
+        fail .GrammarError { code: GRAMMAR_ERR_ARGS }
+    }
+    let b = RegexBuilder { nodes: [], classes: [] }
+    let pos: u64 = 0
+    let root: (u16, u16) = rx_parse_alt(pattern, mut pos, mut b, 0)?
+    if pos != pattern.len() {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    b.nodes[root.1.to_u64()].kind = RX_MATCH
+
+    // Precompute epsilon closure for every NFA state, keeping only RX_BYTE / RX_CLASS / RX_MATCH.
+    let n: u64 = b.nodes.len()
+    let eps: Vec<RegexState> = Vec.with_capacity<RegexState>(n)
+    for s in 0..n {
+        let closure = RegexState { bits: bm_empty() }
+        rx_state_set(mut closure, s.to_u16())
+        loop {
+            let changed: bool = false
+            for w in 0..4 {
+                let rem: u64 = closure.bits[w]
+                while rem != 0 {
+                    let bit: u64 = rem.trailing_zeros()
+                    rem &= rem - 1
+                    let idx: u64 = (w << 6) | bit
+                    let node: RegexNode = b.nodes[idx]
+                    if node.kind == RX_SPLIT {
+                        if node.out1 != RX_NONE && !rx_state_has(closure, node.out1) {
+                            rx_state_set(mut closure, node.out1)
+                            changed = true
+                        }
+                        if node.out2 != RX_NONE && !rx_state_has(closure, node.out2) {
+                            rx_state_set(mut closure, node.out2)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if !changed { break }
+        }
+        // Strip pure epsilon-split bits so runtime stepping visits only active matchers.
+        let pruned = RegexState { bits: bm_empty() }
+        for w in 0..4 {
+            let rem: u64 = closure.bits[w]
+            while rem != 0 {
+                let bit: u64 = rem.trailing_zeros()
+                rem &= rem - 1
+                let idx: u64 = (w << 6) | bit
+                if b.nodes[idx].kind != RX_SPLIT {
+                    rx_state_set(mut pruned, idx.to_u16())
+                }
+            }
+        }
+        eps.push(pruned)
+    }
+
+    let start: RegexState = eps[root.0.to_u64()]
+    RegexCompiled {
+        nodes: move b.nodes,
+        classes: move b.classes,
+        eps: move eps,
+        start,
+        match_state: root.1,
+    }
+}
+
+@inline
+priv fn regex_can_finish(rx: RegexCompiled, st: RegexState) -> bool {
+    rx.match_state != RX_NONE && rx_state_has(st, rx.match_state)
+}
+
+priv fn regex_first_bytes(rx: RegexCompiled, st: RegexState) -> [u64; 4] {
+    let bm: [u64; 4] = bm_empty()
+    for w in 0..4 {
+        let rem: u64 = st.bits[w]
+        while rem != 0 {
+            let bit: u64 = rem.trailing_zeros()
+            rem &= rem - 1
+            let idx: u64 = (w << 6) | bit
+            let node: RegexNode = rx.nodes[idx]
+            if node.kind == RX_BYTE {
+                bm_set(mut bm, node.byte)
+            } else if node.kind == RX_CLASS {
+                bm_or_into(mut bm, rx.classes[node.class_idx.to_u64()].bits)
+            }
+        }
+    }
+    bm
+}
+
+priv fn regex_step_byte(rx: RegexCompiled, st: RegexState, b: u8) -> Option<RegexState> {
+    let nxt: [u64; 4] = bm_empty()
+    for w in 0..4 {
+        let rem: u64 = st.bits[w]
+        while rem != 0 {
+            let bit: u64 = rem.trailing_zeros()
+            rem &= rem - 1
+            let idx: u64 = (w << 6) | bit
+            let node: RegexNode = rx.nodes[idx]
+            let hit: bool = if node.kind == RX_BYTE {
+                node.byte == b
+            } else if node.kind == RX_CLASS {
+                bm_has(rx.classes[node.class_idx.to_u64()].bits, b)
+            } else {
+                false
+            }
+            if hit && node.out1 != RX_NONE {
+                bm_or_into(mut nxt, rx.eps[node.out1.to_u64()].bits)
+            }
+        }
+    }
+    if bm_is_empty(nxt) {
+        .None
+    } else {
+        .Some(RegexState { bits: nxt })
+    }
+}
+
+// ============================================================================
+// Deterministic Byte-Level Pushdown Automaton for `ConstraintKind.JsonSchema`
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct SchemaNode {
+    kind: u8,
+    prop_start: u16,
+    prop_count: u16,
+    extra_schema: u16,
+    item_schema: u16,
+    min_items: u32,
+    max_items: u32,
+    req_mask: u64,
+}
+
+@derive(Copy, Eq)
+priv struct SchemaProp {
+    key_off: u32,
+    key_len: u32,
+    val_schema: u16,
+}
+
+@derive(Copy, Eq)
+priv struct EnumLit {
+    off: u32,
+    len: u32,
+}
+
+priv struct SchemaCompiled {
+    nodes: Vec<SchemaNode>,
+    props: Vec<SchemaProp>,
+    enum_lits: Vec<EnumLit>,
+    lit_bytes: Vec<u8>,
+    root: u16,
+}
+
+@derive(Copy, Eq)
+priv struct SchemaFrame {
+    schema_id: u16,
+    phase: u8,
+    sub: u8,
+    aux: u16,
+    count: u32,
+    mask: u64,
+    key_mask: u64,
+}
+
+@derive(Eq)
+priv struct SchemaState {
+    frames: [SchemaFrame; 32],
+    depth: u8,
+}
+
+@inline
+priv fn empty_schema_frame() -> SchemaFrame {
+    SchemaFrame {
+        schema_id: 0,
+        phase: PH_VAL_START,
+        sub: 0,
+        aux: 0,
+        count: 0,
+        mask: 0,
+        key_mask: 0,
+    }
+}
+
+priv fn empty_schema_state() -> SchemaState {
+    SchemaState {
+        frames: [empty_schema_frame(); 32],
+        depth: 0,
+    }
+}
+
+priv fn reset_schema_state(mut st: SchemaState, root: u16) {
+    st.frames[0] = SchemaFrame {
+        schema_id: root,
+        phase: PH_VAL_START,
+        sub: 0,
+        aux: 0,
+        count: 0,
+        mask: 0,
+        key_mask: 0,
+    }
+    st.depth = 1
+}
+
+priv fn init_schema_state(root: u16) -> SchemaState {
+    let st: SchemaState = empty_schema_state()
+    reset_schema_state(mut st, root)
+    st
+}
+
+@inline
+priv fn copy_schema_state(src: SchemaState, mut dst: SchemaState) {
+    let d: u64 = src.depth.to_u64()
+    dst.depth = src.depth
+    for i in 0..d {
+        dst.frames[i] = src.frames[i]
+    }
+}
+
+priv fn empty_schema_compiled() -> SchemaCompiled {
+    SchemaCompiled {
+        nodes: [],
+        props: [],
+        enum_lits: [],
+        lit_bytes: [],
+        root: SCHEMA_ANY_ID,
+    }
+}
+
+priv fn schema_push_node(mut sc: SchemaCompiled, node: SchemaNode) -> u16 fails { Error } {
+    if sc.nodes.len() >= MAX_SCHEMA_NODES {
+        fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+    }
+    let id: u16 = sc.nodes.len().to_u16()
+    sc.nodes.push(node)
+    id
+}
+
+priv fn schema_push_lit_bytes(mut sc: SchemaCompiled, bytes: [u8]) -> (u32, u32) {
+    let off: u32 = sc.lit_bytes.len().to_u32()
+    for b in bytes {
+        sc.lit_bytes.push(b)
+    }
+    (off, bytes.len().to_u32())
+}
+
+priv fn schema_node_leaf(kind: u8) -> SchemaNode {
+    SchemaNode {
+        kind,
+        prop_start: 0,
+        prop_count: 0,
+        extra_schema: NO_SCHEMA,
+        item_schema: SCHEMA_ANY_ID,
+        min_items: 0,
+        max_items: std.u32.MAX,
+        req_mask: 0,
+    }
+}
+
+priv fn compile_schema_object(
+    mut sc: SchemaCompiled,
+    v: std.json.Value,
+    depth: u64,
+) -> u16 fails { Error } {
+    let local_keys: Vec<str> = []
+    let local_schemas: Vec<u16> = []
+
+    if v.get_view("properties") is .Some(props_val) {
+        match props_val {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min(keys.len(), values.len())
+                if n > MAX_SCHEMA_SLOTS {
+                    fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+                }
+                for i in 0..n {
+                    let k: str = keys.get(i).clone()
+                    let child_id: u16 = compile_schema_value(mut sc, values.get(i), depth + 1)?
+                    local_keys.push(move k)
+                    local_schemas.push(child_id)
+                }
+            }
+            _ => fail .GrammarError { code: GRAMMAR_ERR_INVALID },
+        }
+    }
+
+    let req_mask: u64 = 0
+    if v.get_view("required") is .Some(req_val) {
+        match req_val {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let .Some(req_name) = items.get(i).as_str_view() else {
+                        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+                    }
+                    let found_idx: Option<u64> = for j in 0..local_keys.len() {
+                        if local_keys[j] == req_name {
+                            break .Some(j)
+                        }
+                    } else { .None }
+                    let idx: u64 = match found_idx {
+                        .Some(j) => j,
+                        .None => {
+                            if local_keys.len() >= MAX_SCHEMA_SLOTS {
+                                fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+                            }
+                            let added: u64 = local_keys.len()
+                            local_keys.push(req_name.to_owned())
+                            local_schemas.push(SCHEMA_ANY_ID)
+                            added
+                        }
+                    }
+                    req_mask |= 1u64 << idx
+                }
+            }
+            _ => fail .GrammarError { code: GRAMMAR_ERR_INVALID },
+        }
+    }
+
+    let extra_schema: u16 = match v.get_view("additionalProperties") {
+        .Some(ap) => match ap {
+            .Bool { value } => if value { SCHEMA_ANY_ID } else { NO_SCHEMA },
+            .Object { .. } => compile_schema_value(mut sc, ap, depth + 1)?,
+            _ => fail .GrammarError { code: GRAMMAR_ERR_INVALID },
+        },
+        .None => if local_keys.len() > 0 { NO_SCHEMA } else { SCHEMA_ANY_ID },
+    }
+
+    // Reserve contiguous slice in `sc.props` AFTER child compilation so nested objects don't interleave.
+    let prop_start: u16 = sc.props.len().to_u16()
+    let prop_count: u16 = local_keys.len().to_u16()
+    for i in 0..local_keys.len() {
+        let encoded_key: str = std.json.encode(local_keys[i])
+        let (key_off, key_len): (u32, u32) = schema_push_lit_bytes(mut sc, encoded_key)
+        sc.props.push(SchemaProp {
+            key_off,
+            key_len,
+            val_schema: local_schemas[i],
+        })
+    }
+
+    schema_push_node(mut sc, SchemaNode {
+        kind: SK_OBJECT,
+        prop_start,
+        prop_count,
+        extra_schema,
+        item_schema: SCHEMA_ANY_ID,
+        min_items: 0,
+        max_items: std.u32.MAX,
+        req_mask,
+    })?
+}
+
+priv fn compile_schema_array(
+    mut sc: SchemaCompiled,
+    v: std.json.Value,
+    depth: u64,
+) -> u16 fails { Error } {
+    let item_schema: u16 = match v.get_view("items") {
+        .Some(iv) => compile_schema_value(mut sc, iv, depth + 1)?,
+        .None => SCHEMA_ANY_ID,
+    }
+    let min_items: u32 = match v.get_view("minItems") {
+        .Some(mv) => {
+            let .Some(n) = mv.as_u64() else {
+                fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+            }
+            if n > std.u32.MAX.to_u64() {
+                fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+            }
+            n.to_u32()
+        }
+        .None => 0,
+    }
+    let max_items: u32 = match v.get_view("maxItems") {
+        .Some(mv) => {
+            let .Some(n) = mv.as_u64() else {
+                fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+            }
+            if n > std.u32.MAX.to_u64() {
+                fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+            }
+            n.to_u32()
+        }
+        .None => std.u32.MAX,
+    }
+    if max_items < min_items {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    schema_push_node(mut sc, SchemaNode {
+        kind: SK_ARRAY,
+        prop_start: 0,
+        prop_count: 0,
+        extra_schema: NO_SCHEMA,
+        item_schema,
+        min_items,
+        max_items,
+        req_mask: 0,
+    })?
+}
+
+priv fn compile_schema_enum(mut sc: SchemaCompiled, enum_val: std.json.Value) -> u16 fails { Error } {
+    match enum_val {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0 {
+                fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+            }
+            if n > MAX_SCHEMA_SLOTS {
+                fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+            }
+            let start: u16 = sc.enum_lits.len().to_u16()
+            for i in 0..n {
+                let encoded: str = items.get(i).encode()
+                let (off, len): (u32, u32) = schema_push_lit_bytes(mut sc, encoded)
+                sc.enum_lits.push(EnumLit { off, len })
+            }
+            schema_push_node(mut sc, SchemaNode {
+                kind: SK_ENUM,
+                prop_start: start,
+                prop_count: n.to_u16(),
+                extra_schema: NO_SCHEMA,
+                item_schema: SCHEMA_ANY_ID,
+                min_items: 0,
+                max_items: std.u32.MAX,
+                req_mask: 0,
+            })?
+        }
+        _ => fail .GrammarError { code: GRAMMAR_ERR_INVALID },
+    }
+}
+
+priv fn compile_schema_value(
+    mut sc: SchemaCompiled,
+    v: std.json.Value,
+    depth: u64,
+) -> u16 fails { Error } {
+    if depth >= MAX_SCHEMA_DEPTH {
+        fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+    }
+    if !v.is_object() {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    if v.get_view("enum") is .Some(ev) {
+        return compile_schema_enum(mut sc, ev)?
+    }
+    if v.get_view("type") is .Some(tv) {
+        let .Some(ty) = tv.as_str_view() else {
+            fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+        }
+        if ty == "object" {
+            compile_schema_object(mut sc, v, depth)?
+        } else if ty == "array" {
+            compile_schema_array(mut sc, v, depth)?
+        } else if ty == "string" {
+            schema_push_node(mut sc, schema_node_leaf(SK_STR))?
+        } else if ty == "integer" {
+            schema_push_node(mut sc, schema_node_leaf(SK_INT))?
+        } else if ty == "number" {
+            schema_push_node(mut sc, schema_node_leaf(SK_NUM))?
+        } else if ty == "boolean" {
+            schema_push_node(mut sc, schema_node_leaf(SK_BOOL))?
+        } else if ty == "null" {
+            schema_push_node(mut sc, schema_node_leaf(SK_NULL))?
+        } else {
+            fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+        }
+    } else if v.get_view("properties") is .Some(_)
+        || v.get_view("required") is .Some(_)
+        || v.get_view("additionalProperties") is .Some(_) {
+        compile_schema_object(mut sc, v, depth)?
+    } else if v.get_view("items") is .Some(_)
+        || v.get_view("minItems") is .Some(_)
+        || v.get_view("maxItems") is .Some(_) {
+        compile_schema_array(mut sc, v, depth)?
+    } else {
+        SCHEMA_ANY_ID
+    }
+}
+
+priv fn compile_json_schema(spec: str) -> SchemaCompiled fails { Error } {
+    if spec.len() == 0 {
+        fail .GrammarError { code: GRAMMAR_ERR_ARGS }
+    }
+    let root_val: std.json.Value = try {
+        std.json.Value.parse(spec)?
+    } catch {
+        std.json.Bad { .. } => fail .GrammarError { code: GRAMMAR_ERR_INVALID },
+    }
+    let sc = SchemaCompiled {
+        nodes: [],
+        props: [],
+        enum_lits: [],
+        lit_bytes: [],
+        root: SCHEMA_ANY_ID,
+    }
+    // Pre-register built-in Any / AnyObject / AnyArray nodes at indices 0, 1, 2.
+    let _ = schema_push_node(mut sc, schema_node_leaf(SK_ANY))?
+    let _ = schema_push_node(mut sc, SchemaNode {
+        kind: SK_OBJECT,
+        prop_start: 0,
+        prop_count: 0,
+        extra_schema: SCHEMA_ANY_ID,
+        item_schema: SCHEMA_ANY_ID,
+        min_items: 0,
+        max_items: std.u32.MAX,
+        req_mask: 0,
+    })?
+    let _ = schema_push_node(mut sc, SchemaNode {
+        kind: SK_ARRAY,
+        prop_start: 0,
+        prop_count: 0,
+        extra_schema: NO_SCHEMA,
+        item_schema: SCHEMA_ANY_ID,
+        min_items: 0,
+        max_items: std.u32.MAX,
+        req_mask: 0,
+    })?
+    sc.root = compile_schema_value(mut sc, root_val, 0)?
+    sc
+}
+
+// ============================================================================
+// JSON Schema Byte-Level Stepper (Zero Heap Allocations)
+// ============================================================================
+
+@inline
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Steps one byte of a JSON string body (after opening `"`), validating RFC 8259 escapes & UTF-8.
+priv fn step_json_str_byte(sub: u8, b: u8) -> u8 {
+    if sub == STR_BODY {
+        if b == '"' {
+            STR_DONE
+        } else if b == '\\' {
+            STR_ESC
+        } else if b < 0x20 {
+            STR_ERR
+        } else if b < 0x80 {
+            STR_BODY
+        } else if b >= 0xc2 && b <= 0xdf {
+            STR_UTF8_1
+        } else if b == 0xe0 {
+            STR_UTF8_E0
+        } else if (b >= 0xe1 && b <= 0xec) || (b >= 0xee && b <= 0xef) {
+            STR_UTF8_2
+        } else if b == 0xed {
+            STR_UTF8_ED
+        } else if b == 0xf0 {
+            STR_UTF8_F0
+        } else if b >= 0xf1 && b <= 0xf3 {
+            STR_UTF8_3
+        } else if b == 0xf4 {
+            STR_UTF8_F4
+        } else {
+            STR_ERR
+        }
+    } else if sub == STR_ESC {
+        if b == '"' || b == '\\' || b == '/' || b == 'b' || b == 'f'
+            || b == 'n' || b == 'r' || b == 't' {
+            STR_BODY
+        } else if b == 'u' {
+            STR_U4
+        } else {
+            STR_ERR
+        }
+    } else if sub == STR_U4 {
+        if is_hex(b) { STR_U3 } else { STR_ERR }
+    } else if sub == STR_U3 {
+        if is_hex(b) { STR_U2 } else { STR_ERR }
+    } else if sub == STR_U2 {
+        if is_hex(b) { STR_U1 } else { STR_ERR }
+    } else if sub == STR_U1 {
+        if is_hex(b) { STR_BODY } else { STR_ERR }
+    } else if sub == STR_UTF8_1 {
+        if b >= 0x80 && b <= 0xbf { STR_BODY } else { STR_ERR }
+    } else if sub == STR_UTF8_2 {
+        if b >= 0x80 && b <= 0xbf { STR_UTF8_1 } else { STR_ERR }
+    } else if sub == STR_UTF8_3 {
+        if b >= 0x80 && b <= 0xbf { STR_UTF8_2 } else { STR_ERR }
+    } else if sub == STR_UTF8_E0 {
+        if b >= 0xa0 && b <= 0xbf { STR_UTF8_1 } else { STR_ERR }
+    } else if sub == STR_UTF8_ED {
+        if b >= 0x80 && b <= 0x9f { STR_UTF8_1 } else { STR_ERR }
+    } else if sub == STR_UTF8_F0 {
+        if b >= 0x90 && b <= 0xbf { STR_UTF8_2 } else { STR_ERR }
+    } else if sub == STR_UTF8_F4 {
+        if b >= 0x80 && b <= 0x8f { STR_UTF8_2 } else { STR_ERR }
+    } else {
+        STR_ERR
+    }
+}
+
+/// Checks whether an active `PH_ENUM` frame has at least one literal already complete at `pos`.
+priv fn enum_has_complete(sc: SchemaCompiled, node: SchemaNode, mask: u64, pos: u16) -> bool {
+    let rem: u64 = mask
+    let pos_u32: u32 = pos.to_u32()
+    while rem != 0 {
+        let k: u64 = rem.trailing_zeros()
+        rem &= rem - 1
+        let lit: EnumLit = sc.enum_lits[node.prop_start.to_u64() + k]
+        if lit.len == pos_u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `frame` holds a non-self-delimiting value that is syntactically complete.
+priv fn frame_can_end_value(sc: SchemaCompiled, frame: SchemaFrame) -> bool {
+    if frame.phase == PH_INT {
+        frame.sub == INT_ZERO || frame.sub == INT_DIG
+    } else if frame.phase == PH_NUM {
+        frame.sub == NUM_ZERO
+            || frame.sub == NUM_INT
+            || frame.sub == NUM_FRAC
+            || frame.sub == NUM_EXP_DIG
+    } else if frame.phase == PH_ENUM {
+        let node: SchemaNode = sc.nodes[frame.schema_id.to_u64()]
+        enum_has_complete(sc, node, frame.mask, frame.aux)
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when the JSON document is complete and a stop token may be accepted.
+priv fn schema_can_finish(sc: SchemaCompiled, st: SchemaState) -> bool {
+    if st.depth == 0 {
+        true
+    } else if st.depth == 1 {
+        frame_can_end_value(sc, st.frames[0])
+    } else {
+        false
+    }
+}
+
+/// Advances one byte in an active `PH_ENUM` (or starts it from `PH_VAL_START` at `pos == 0`).
+/// Returns `0` = rejected, `1` = consumed and still active, `2` = consumed and completed (popped),
+/// `3` = not consumed here, but already complete -> caller should pop and re-dispatch `b`.
+priv fn step_enum_byte(
+    sc: SchemaCompiled,
+    node: SchemaNode,
+    mut frame: SchemaFrame,
+    b: u8,
+) -> u8 {
+    let pos: u32 = frame.aux.to_u32()
+    let rem: u64 = frame.mask
+    let next_mask: u64 = 0
+    let any_continue: bool = false
+    while rem != 0 {
+        let k: u64 = rem.trailing_zeros()
+        rem &= rem - 1
+        let lit: EnumLit = sc.enum_lits[node.prop_start.to_u64() + k]
+        if pos < lit.len && sc.lit_bytes[(lit.off + pos).to_u64()] == b {
+            next_mask |= 1u64 << k
+            if pos + 1 < lit.len {
+                any_continue = true
+            }
+        }
+    }
+    if next_mask == 0 {
+        if pos > 0 && enum_has_complete(sc, node, frame.mask, frame.aux) {
+            return 3
+        }
+        return 0
+    }
+    if !any_continue {
+        return 2
+    }
+    frame.phase = PH_ENUM
+    frame.mask = next_mask
+    frame.aux += 1
+    1
+}
+
+/// Advances the PDA state `st` by one UTF-8 byte `b` in place (zero heap allocations).
+priv fn schema_step_byte(sc: SchemaCompiled, mut st: SchemaState, b: u8) -> bool {
+    loop {
+        if st.depth == 0 {
+            return is_json_ws(b)
+        }
+        let top_idx: u64 = st.depth.to_u64() - 1
+        let frame: SchemaFrame = st.frames[top_idx]
+        let node: SchemaNode = sc.nodes[frame.schema_id.to_u64()]
+        let phase: u8 = frame.phase
+
+        if phase == PH_VAL_START {
+            if is_json_ws(b) {
+                return true
+            }
+            let kind: u8 = node.kind
+            if kind == SK_ANY {
+                if b == '{' {
+                    st.frames[top_idx] = SchemaFrame {
+                        schema_id: SCHEMA_ANY_OBJ_ID,
+                        phase: PH_OBJ_START,
+                        sub: 0,
+                        aux: 0,
+                        count: 0,
+                        mask: 0,
+                        key_mask: 0,
+                    }
+                    return true
+                } else if b == '[' {
+                    st.frames[top_idx] = SchemaFrame {
+                        schema_id: SCHEMA_ANY_ARR_ID,
+                        phase: PH_ARR_START,
+                        sub: 0,
+                        aux: 0,
+                        count: 0,
+                        mask: 0,
+                        key_mask: 0,
+                    }
+                    return true
+                } else if b == '"' {
+                    st.frames[top_idx].phase = PH_STR
+                    st.frames[top_idx].sub = STR_BODY
+                    return true
+                } else if b == 't' {
+                    st.frames[top_idx].phase = PH_BOOL_T
+                    st.frames[top_idx].sub = 1
+                    return true
+                } else if b == 'f' {
+                    st.frames[top_idx].phase = PH_BOOL_F
+                    st.frames[top_idx].sub = 1
+                    return true
+                } else if b == 'n' {
+                    st.frames[top_idx].phase = PH_NULL
+                    st.frames[top_idx].sub = 1
+                    return true
+                } else if b == '-' {
+                    st.frames[top_idx].phase = PH_NUM
+                    st.frames[top_idx].sub = NUM_SIGN
+                    return true
+                } else if b == '0' {
+                    st.frames[top_idx].phase = PH_NUM
+                    st.frames[top_idx].sub = NUM_ZERO
+                    return true
+                } else if b >= '1' && b <= '9' {
+                    st.frames[top_idx].phase = PH_NUM
+                    st.frames[top_idx].sub = NUM_INT
+                    return true
+                }
+                return false
+            } else if kind == SK_OBJECT {
+                if b != '{' { return false }
+                st.frames[top_idx].phase = PH_OBJ_START
+                st.frames[top_idx].mask = 0
+                st.frames[top_idx].key_mask = 0
+                return true
+            } else if kind == SK_ARRAY {
+                if b != '[' { return false }
+                st.frames[top_idx].phase = PH_ARR_START
+                st.frames[top_idx].count = 0
+                return true
+            } else if kind == SK_STR {
+                if b != '"' { return false }
+                st.frames[top_idx].phase = PH_STR
+                st.frames[top_idx].sub = STR_BODY
+                return true
+            } else if kind == SK_BOOL {
+                if b == 't' {
+                    st.frames[top_idx].phase = PH_BOOL_T
+                    st.frames[top_idx].sub = 1
+                    return true
+                } else if b == 'f' {
+                    st.frames[top_idx].phase = PH_BOOL_F
+                    st.frames[top_idx].sub = 1
+                    return true
+                }
+                return false
+            } else if kind == SK_NULL {
+                if b != 'n' { return false }
+                st.frames[top_idx].phase = PH_NULL
+                st.frames[top_idx].sub = 1
+                return true
+            } else if kind == SK_INT {
+                if b == '-' {
+                    st.frames[top_idx].phase = PH_INT
+                    st.frames[top_idx].sub = INT_SIGN
+                    return true
+                } else if b == '0' {
+                    st.frames[top_idx].phase = PH_INT
+                    st.frames[top_idx].sub = INT_ZERO
+                    return true
+                } else if b >= '1' && b <= '9' {
+                    st.frames[top_idx].phase = PH_INT
+                    st.frames[top_idx].sub = INT_DIG
+                    return true
+                }
+                return false
+            } else if kind == SK_NUM {
+                if b == '-' {
+                    st.frames[top_idx].phase = PH_NUM
+                    st.frames[top_idx].sub = NUM_SIGN
+                    return true
+                } else if b == '0' {
+                    st.frames[top_idx].phase = PH_NUM
+                    st.frames[top_idx].sub = NUM_ZERO
+                    return true
+                } else if b >= '1' && b <= '9' {
+                    st.frames[top_idx].phase = PH_NUM
+                    st.frames[top_idx].sub = NUM_INT
+                    return true
+                }
+                return false
+            } else if kind == SK_ENUM {
+                let ef = SchemaFrame {
+                    schema_id: frame.schema_id,
+                    phase: PH_ENUM,
+                    sub: 0,
+                    aux: 0,
+                    count: 0,
+                    mask: mask_of_n(node.prop_count),
+                    key_mask: 0,
+                }
+                let rc: u8 = step_enum_byte(sc, node, mut ef, b)
+                if rc == 0 {
+                    return false
+                } else if rc == 2 {
+                    st.depth -= 1
+                    return true
+                } else {
+                    st.frames[top_idx] = ef
+                    return true
+                }
+            }
+            return false
+        } else if phase == PH_NULL {
+            let expected: u8 = if frame.sub == 1 { 'u' } else { 'l' }
+            if b != expected { return false }
+            if frame.sub == 3 {
+                st.depth -= 1
+            } else {
+                st.frames[top_idx].sub += 1
+            }
+            return true
+        } else if phase == PH_BOOL_T {
+            let expected: u8 = if frame.sub == 1 { 'r' } else if frame.sub == 2 { 'u' } else { 'e' }
+            if b != expected { return false }
+            if frame.sub == 3 {
+                st.depth -= 1
+            } else {
+                st.frames[top_idx].sub += 1
+            }
+            return true
+        } else if phase == PH_BOOL_F {
+            let expected: u8 = if frame.sub == 1 {
+                'a'
+            } else if frame.sub == 2 {
+                'l'
+            } else if frame.sub == 3 {
+                's'
+            } else {
+                'e'
+            }
+            if b != expected { return false }
+            if frame.sub == 4 {
+                st.depth -= 1
+            } else {
+                st.frames[top_idx].sub += 1
+            }
+            return true
+        } else if phase == PH_STR {
+            let nxt_sub: u8 = step_json_str_byte(frame.sub, b)
+            if nxt_sub == STR_ERR { return false }
+            if nxt_sub == STR_DONE {
+                st.depth -= 1
+            } else {
+                st.frames[top_idx].sub = nxt_sub
+            }
+            return true
+        } else if phase == PH_INT {
+            if frame.sub == INT_SIGN {
+                if b == '0' {
+                    st.frames[top_idx].sub = INT_ZERO
+                    return true
+                } else if b >= '1' && b <= '9' {
+                    st.frames[top_idx].sub = INT_DIG
+                    return true
+                }
+                return false
+            } else if frame.sub == INT_DIG && is_digit(b) {
+                return true
+            }
+            // INT_ZERO or non-digit after INT_DIG: value is complete, pop and re-dispatch `b`.
+            st.depth -= 1
+            continue
+        } else if phase == PH_NUM {
+            if frame.sub == NUM_SIGN {
+                if b == '0' {
+                    st.frames[top_idx].sub = NUM_ZERO
+                    return true
+                } else if b >= '1' && b <= '9' {
+                    st.frames[top_idx].sub = NUM_INT
+                    return true
+                }
+                return false
+            } else if frame.sub == NUM_ZERO {
+                if b == '.' {
+                    st.frames[top_idx].sub = NUM_DOT
+                    return true
+                } else if b == 'e' || b == 'E' {
+                    st.frames[top_idx].sub = NUM_EXP
+                    return true
+                }
+                st.depth -= 1
+                continue
+            } else if frame.sub == NUM_INT {
+                if is_digit(b) {
+                    return true
+                } else if b == '.' {
+                    st.frames[top_idx].sub = NUM_DOT
+                    return true
+                } else if b == 'e' || b == 'E' {
+                    st.frames[top_idx].sub = NUM_EXP
+                    return true
+                }
+                st.depth -= 1
+                continue
+            } else if frame.sub == NUM_DOT {
+                if is_digit(b) {
+                    st.frames[top_idx].sub = NUM_FRAC
+                    return true
+                }
+                return false
+            } else if frame.sub == NUM_FRAC {
+                if is_digit(b) {
+                    return true
+                } else if b == 'e' || b == 'E' {
+                    st.frames[top_idx].sub = NUM_EXP
+                    return true
+                }
+                st.depth -= 1
+                continue
+            } else if frame.sub == NUM_EXP {
+                if b == '+' || b == '-' {
+                    st.frames[top_idx].sub = NUM_EXP_SIGN
+                    return true
+                } else if is_digit(b) {
+                    st.frames[top_idx].sub = NUM_EXP_DIG
+                    return true
+                }
+                return false
+            } else if frame.sub == NUM_EXP_SIGN {
+                if is_digit(b) {
+                    st.frames[top_idx].sub = NUM_EXP_DIG
+                    return true
+                }
+                return false
+            } else {
+                // NUM_EXP_DIG
+                if is_digit(b) {
+                    return true
+                }
+                st.depth -= 1
+                continue
+            }
+        } else if phase == PH_ENUM {
+            let ef: SchemaFrame = frame
+            let rc: u8 = step_enum_byte(sc, node, mut ef, b)
+            if rc == 0 {
+                return false
+            } else if rc == 1 {
+                st.frames[top_idx] = ef
+                return true
+            } else if rc == 2 {
+                st.depth -= 1
+                return true
+            } else {
+                st.depth -= 1
+                continue
+            }
+        } else if phase == PH_ARR_START {
+            if is_json_ws(b) {
+                return true
+            }
+            if b == ']' {
+                if node.min_items > 0 { return false }
+                st.depth -= 1
+                return true
+            }
+            if node.max_items == 0 || st.depth.to_u64() >= MAX_SCHEMA_DEPTH {
+                return false
+            }
+            st.frames[top_idx].phase = PH_ARR_AFTER
+            st.frames[top_idx].count = 1
+            st.frames[st.depth.to_u64()] = SchemaFrame {
+                schema_id: node.item_schema,
+                phase: PH_VAL_START,
+                sub: 0,
+                aux: 0,
+                count: 0,
+                mask: 0,
+                key_mask: 0,
+            }
+            st.depth += 1
+            continue
+        } else if phase == PH_ARR_AFTER {
+            if is_json_ws(b) {
+                return true
+            }
+            if b == ']' {
+                if frame.count < node.min_items { return false }
+                st.depth -= 1
+                return true
+            }
+            if b == ',' {
+                if frame.count >= node.max_items || st.depth.to_u64() >= MAX_SCHEMA_DEPTH {
+                    return false
+                }
+                st.frames[top_idx].count += 1
+                st.frames[st.depth.to_u64()] = SchemaFrame {
+                    schema_id: node.item_schema,
+                    phase: PH_VAL_START,
+                    sub: 0,
+                    aux: 0,
+                    count: 0,
+                    mask: 0,
+                    key_mask: 0,
+                }
+                st.depth += 1
+                return true
+            }
+            return false
+        } else if phase == PH_OBJ_START {
+            if is_json_ws(b) {
+                return true
+            }
+            if b == '}' {
+                if (frame.mask & node.req_mask) != node.req_mask { return false }
+                st.depth -= 1
+                return true
+            }
+            if b == '"' {
+                let all_mask: u64 = mask_of_n(node.prop_count)
+                let avail: u64 = all_mask & ~frame.mask
+                if node.extra_schema == NO_SCHEMA && avail == 0 {
+                    return false
+                }
+                st.frames[top_idx].phase = PH_OBJ_KEY
+                st.frames[top_idx].sub = STR_BODY
+                st.frames[top_idx].aux = 1
+                st.frames[top_idx].key_mask = if node.extra_schema == NO_SCHEMA {
+                    avail
+                } else {
+                    all_mask
+                }
+                return true
+            }
+            return false
+        } else if phase == PH_OBJ_KEY_ONLY {
+            if is_json_ws(b) {
+                return true
+            }
+            if b == '"' {
+                let all_mask: u64 = mask_of_n(node.prop_count)
+                let avail: u64 = all_mask & ~frame.mask
+                if node.extra_schema == NO_SCHEMA && avail == 0 {
+                    return false
+                }
+                st.frames[top_idx].phase = PH_OBJ_KEY
+                st.frames[top_idx].sub = STR_BODY
+                st.frames[top_idx].aux = 1
+                st.frames[top_idx].key_mask = if node.extra_schema == NO_SCHEMA {
+                    avail
+                } else {
+                    all_mask
+                }
+                return true
+            }
+            return false
+        } else if phase == PH_OBJ_KEY {
+            let pos: u32 = frame.aux.to_u32()
+            let next_mask: u64 = 0
+            let finished_k: u16 = PROP_EXTRA
+            let rem: u64 = frame.key_mask
+            while rem != 0 {
+                let k: u64 = rem.trailing_zeros()
+                rem &= rem - 1
+                let prop: SchemaProp = sc.props[node.prop_start.to_u64() + k]
+                if pos < prop.key_len && sc.lit_bytes[(prop.key_off + pos).to_u64()] == b {
+                    next_mask |= 1u64 << k
+                    if pos + 1 == prop.key_len {
+                        finished_k = k.to_u16()
+                    }
+                }
+            }
+            if node.extra_schema == NO_SCHEMA {
+                if next_mask == 0 { return false }
+                if finished_k != PROP_EXTRA {
+                    st.frames[top_idx].mask |= 1u64 << finished_k.to_u64()
+                    st.frames[top_idx].aux = finished_k
+                    st.frames[top_idx].phase = PH_OBJ_COLON
+                    return true
+                }
+                st.frames[top_idx].key_mask = next_mask
+                st.frames[top_idx].aux += 1
+                return true
+            } else {
+                let nxt_sub: u8 = step_json_str_byte(frame.sub, b)
+                if nxt_sub == STR_ERR { return false }
+                if nxt_sub == STR_DONE {
+                    if finished_k != PROP_EXTRA {
+                        let bit: u64 = 1u64 << finished_k.to_u64()
+                        if (frame.mask & bit) != 0 { return false }
+                        st.frames[top_idx].mask |= bit
+                        st.frames[top_idx].aux = finished_k
+                    } else {
+                        st.frames[top_idx].aux = PROP_EXTRA
+                    }
+                    st.frames[top_idx].phase = PH_OBJ_COLON
+                    return true
+                }
+                st.frames[top_idx].sub = nxt_sub
+                st.frames[top_idx].key_mask = next_mask
+                if frame.aux < 65535 {
+                    st.frames[top_idx].aux += 1
+                }
+                return true
+            }
+        } else if phase == PH_OBJ_COLON {
+            if is_json_ws(b) {
+                return true
+            }
+            if b != ':' || st.depth.to_u64() >= MAX_SCHEMA_DEPTH {
+                return false
+            }
+            let val_schema: u16 = if frame.aux == PROP_EXTRA {
+                node.extra_schema
+            } else {
+                sc.props[node.prop_start.to_u64() + frame.aux.to_u64()].val_schema
+            }
+            st.frames[top_idx].phase = PH_OBJ_AFTER
+            st.frames[st.depth.to_u64()] = SchemaFrame {
+                schema_id: val_schema,
+                phase: PH_VAL_START,
+                sub: 0,
+                aux: 0,
+                count: 0,
+                mask: 0,
+                key_mask: 0,
+            }
+            st.depth += 1
+            return true
+        } else {
+            // PH_OBJ_AFTER
+            if is_json_ws(b) {
+                return true
+            }
+            if b == '}' {
+                if (frame.mask & node.req_mask) != node.req_mask { return false }
+                st.depth -= 1
+                return true
+            }
+            if b == ',' {
+                let all_mask: u64 = mask_of_n(node.prop_count)
+                let avail: u64 = all_mask & ~frame.mask
+                if node.extra_schema == NO_SCHEMA && avail == 0 {
+                    return false
+                }
+                st.frames[top_idx].phase = PH_OBJ_KEY_ONLY
+                return true
+            }
+            return false
+        }
+    }
+}
+
+/// Computes the exact 256-bit allowed first-byte filter for `cur` using scratch state `tmp`.
+priv fn schema_first_bytes(
+    sc: SchemaCompiled,
+    cur: SchemaState,
+    mut tmp: SchemaState,
+) -> [u64; 4] {
+    let bm: [u64; 4] = bm_empty()
+    for b in 0u64..256u64 {
+        copy_schema_state(cur, mut tmp)
+        if schema_step_byte(sc, mut tmp, b.to_u8()) {
+            bm_set(mut bm, b.to_u8())
+        }
+    }
+    bm
+}
+
+// ============================================================================
+// Public `GrammarEngine`
+// ============================================================================
+
+/// Pure-Blood constrained decoding engine holding vocabulary CSR bytes, compiled JSON Schema or
+/// Regex automaton, current parser state, and pre-allocated scratch state for zero-allocation
+/// logit masking during token generation.
+pub struct GrammarEngine {
+    pub vocab_size: u64,
+    priv n_tokens: u64,
+    priv offsets: Vec<u32>,
+    priv data: Vec<u8>,
+    priv is_stop: Vec<u8>,
+    priv is_special: Vec<u8>,
+    priv kind: ConstraintKind,
+    priv schema: SchemaCompiled,
+    priv regex: RegexCompiled,
+    priv schema_cur: SchemaState,
+    priv schema_tmp: SchemaState,
+    priv regex_cur: RegexState,
+    priv terminated: bool,
+    priv active: bool,
+}
+
+/// Compiles a constrained decoding engine of `kind` from `spec` against the vocabulary CSR
+/// `(offsets, data, stop_ids, special_ids, vocab_size)`.
+pub fn GrammarEngine.compile(
+    offsets: [u32],
+    data: [u8],
+    stop_ids: [u32],
+    special_ids: [u32],
+    vocab_size: u32,
+    kind: ConstraintKind,
+    spec: str,
+) -> GrammarEngine fails { Error } {
+    if offsets.len() < 1 {
+        fail .GrammarError { code: GRAMMAR_ERR_ARGS }
+    }
+    let n_tokens: u64 = offsets.len() - 1
+    let prev_off: u32 = offsets[0]
+    if prev_off != 0 {
+        fail .GrammarError { code: GRAMMAR_ERR_ARGS }
+    }
+    for i in 1..offsets.len() {
+        let cur: u32 = offsets[i]
+        if cur < prev_off || cur.to_u64() > data.len() {
+            fail .GrammarError { code: GRAMMAR_ERR_ARGS }
+        }
+        prev_off = cur
+    }
+
+    let own_offsets: Vec<u32> = Vec.with_capacity<u32>(offsets.len())
+    for o in offsets {
+        own_offsets.push(o)
+    }
+    let own_data: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for b in data {
+        own_data.push(b)
+    }
+    let is_stop: Vec<u8> = Vec.filled<u8>(n_tokens, 0)
+    for sid in stop_ids {
+        let idx: u64 = sid.to_u64()
+        if idx < n_tokens {
+            is_stop[idx] = 1
+        }
+    }
+    let is_special: Vec<u8> = Vec.filled<u8>(n_tokens, 0)
+    for sp in special_ids {
+        let idx: u64 = sp.to_u64()
+        if idx < n_tokens {
+            is_special[idx] = 1
+        }
+    }
+
+    let schema: SchemaCompiled = empty_schema_compiled()
+    let regex: RegexCompiled = empty_regex_compiled()
+    let schema_cur: SchemaState = empty_schema_state()
+    let regex_cur: RegexState = RegexState { bits: bm_empty() }
+
+    match kind {
+        .JsonSchema => {
+            schema = compile_json_schema(spec)?
+            schema_cur = init_schema_state(schema.root)
+        }
+        .Regex => {
+            regex = compile_regex(spec)?
+            regex_cur = regex.start
+        }
+    }
+
+    GrammarEngine {
+        vocab_size: vocab_size.to_u64(),
+        n_tokens,
+        offsets: move own_offsets,
+        data: move own_data,
+        is_stop: move is_stop,
+        is_special: move is_special,
+        kind,
+        schema: move schema,
+        regex: move regex,
+        schema_cur: move schema_cur,
+        schema_tmp: empty_schema_state(),
+        regex_cur,
+        terminated: false,
+        active: true,
+    }
+}
+
+/// Masks every disallowed token in `logits` to `-infinity` with zero heap allocations.
+pub fn GrammarEngine.mask_logits(mut g: GrammarEngine, mut logits: [f32]) fails { Error } {
+    if !g.active {
+        fail .GrammarError { code: GRAMMAR_ERR_HANDLE }
+    }
+    let limit: u64 = std.num.min(logits.len(), g.vocab_size)
+    if g.terminated {
+        for tid in 0..limit {
+            logits[tid] = std.f32.NEG_INFINITY
+        }
+        return
+    }
+
+    let can_stop: bool = match g.kind {
+        .JsonSchema => schema_can_finish(g.schema, g.schema_cur),
+        .Regex => regex_can_finish(g.regex, g.regex_cur),
+    }
+    let first_ok: [u64; 4] = match g.kind {
+        .JsonSchema => schema_first_bytes(g.schema, g.schema_cur, mut g.schema_tmp),
+        .Regex => regex_first_bytes(g.regex, g.regex_cur),
+    }
+
+    for tid in 0..limit {
+        if tid >= g.n_tokens {
+            logits[tid] = std.f32.NEG_INFINITY
+            continue
+        }
+        if g.is_stop[tid] != 0 {
+            if !can_stop {
+                logits[tid] = std.f32.NEG_INFINITY
+            }
+            continue
+        }
+        if g.is_special[tid] != 0 {
+            logits[tid] = std.f32.NEG_INFINITY
+            continue
+        }
+        let start: u64 = g.offsets[tid].to_u64()
+        let end: u64 = g.offsets[tid + 1].to_u64()
+        if end <= start {
+            logits[tid] = std.f32.NEG_INFINITY
+            continue
+        }
+        if !bm_has(first_ok, g.data[start]) {
+            logits[tid] = std.f32.NEG_INFINITY
+            continue
+        }
+        if end - start == 1 {
+            continue
+        }
+        let allowed: bool = match g.kind {
+            .JsonSchema => {
+                copy_schema_state(g.schema_cur, mut g.schema_tmp)
+                for p in start..end {
+                    if !schema_step_byte(g.schema, mut g.schema_tmp, g.data[p]) {
+                        break false
+                    }
+                } else { true }
+            }
+            .Regex => {
+                let st: RegexState = g.regex_cur
+                for p in start..end {
+                    let .Some(nxt) = regex_step_byte(g.regex, st, g.data[p]) else {
+                        break false
+                    }
+                    st = nxt
+                } else { true }
+            }
+        }
+        if !allowed {
+            logits[tid] = std.f32.NEG_INFINITY
+        }
+    }
+}
+
+/// Advances the grammar state by `token_id` with zero heap allocations and returns `true` when
+/// decoding has terminated (after accepting a stop token at a complete state).
+pub fn GrammarEngine.accept_token(mut g: GrammarEngine, token_id: u32) -> bool fails { Error } {
+    if !g.active {
+        fail .GrammarError { code: GRAMMAR_ERR_HANDLE }
+    }
+    let tid: u64 = token_id.to_u64()
+    if g.terminated || tid >= g.n_tokens {
+        fail .GrammarError { code: GRAMMAR_ERR_REJECTED }
+    }
+    if g.is_stop[tid] != 0 {
+        let done: bool = match g.kind {
+            .JsonSchema => schema_can_finish(g.schema, g.schema_cur),
+            .Regex => regex_can_finish(g.regex, g.regex_cur),
+        }
+        if !done {
+            fail .GrammarError { code: GRAMMAR_ERR_REJECTED }
+        }
+        g.terminated = true
+        return true
+    }
+    if g.is_special[tid] != 0 {
+        fail .GrammarError { code: GRAMMAR_ERR_REJECTED }
+    }
+    let start: u64 = g.offsets[tid].to_u64()
+    let end: u64 = g.offsets[tid + 1].to_u64()
+    if end <= start {
+        fail .GrammarError { code: GRAMMAR_ERR_REJECTED }
+    }
+    match g.kind {
+        .JsonSchema => {
+            copy_schema_state(g.schema_cur, mut g.schema_tmp)
+            for p in start..end {
+                if !schema_step_byte(g.schema, mut g.schema_tmp, g.data[p]) {
+                    fail .GrammarError { code: GRAMMAR_ERR_REJECTED }
+                }
+            }
+            copy_schema_state(g.schema_tmp, mut g.schema_cur)
+        }
+        .Regex => {
+            let st: RegexState = g.regex_cur
+            for p in start..end {
+                let .Some(nxt) = regex_step_byte(g.regex, st, g.data[p]) else {
+                    fail .GrammarError { code: GRAMMAR_ERR_REJECTED }
+                }
+                st = nxt
+            }
+            g.regex_cur = st
+        }
+    }
+    false
+}
+
+/// Returns `true` when the engine has reached a terminated state after accepting a stop token.
+pub fn GrammarEngine.is_terminated(g: GrammarEngine) -> bool {
+    g.active && g.terminated
+}
+
+/// Resets the engine to its initial grammar state with zero heap allocations.
+pub fn GrammarEngine.reset(mut g: GrammarEngine) {
+    if !g.active { return }
+    g.terminated = false
+    match g.kind {
+        .JsonSchema => {
+            reset_schema_state(mut g.schema_cur, g.schema.root)
+        }
+        .Regex => {
+            g.regex_cur = g.regex.start
+        }
+    }
+}
+
+/// Clears internal buffers and marks the engine inactive (idempotent).
+pub fn GrammarEngine.close(mut g: GrammarEngine) {
+    g.active = false
+    g.terminated = false
+    g.offsets.clear()
+    g.data.clear()
+    g.is_stop.clear()
+    g.is_special.clear()
+}

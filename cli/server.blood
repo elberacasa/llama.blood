@@ -1,0 +1,805 @@
+/// OpenAI-compatible HTTP/1.1 and real-time Server-Sent Events (SSE) inference server
+/// (`llama.blood serve`), built over `pkg/http` framing, `http.SseWriter`, and `llama.core.Session`.
+namespace llama.cli
+
+/// Maximum accepted HTTP request body size (4 MiB).
+priv const MAX_REQ_BODY: u64 = 4_194_304
+
+/// Chunk size per socket read when reading HTTP requests.
+priv const NET_READ_CHUNK: u64 = 16_384
+
+/// Poll tokens distinguishing the listening socket and signal watcher.
+priv const POLL_LISTENER: u64 = 1
+priv const POLL_SIGNALS: u64 = 2
+
+/// Parsed OpenAI `/v1/chat/completions` request payload.
+@derive(Eq, Show)
+pub struct ChatCompletionRequest {
+    pub messages: Vec<llama.core.ChatMessage>,
+    pub sampler: llama.core.SamplerConfig = llama.core.SamplerConfig {},
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    pub stream: bool = false,
+    pub json_schema: Option<str> = .None,
+}
+
+/// Typed request validation error mapping directly to an HTTP status code and OpenAI error body.
+@derive(Eq, Show)
+pub struct ApiError {
+    pub status: u16,
+    pub message: str,
+}
+
+/// Parses `--host` and `--port` into a [[std.sys.SocketAddr]].
+pub fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { Error } {
+    if host == "localhost" {
+        return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    }
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(v4) {
+        return std.sys.SocketAddr.v4(v4, port)
+    }
+    if (try std.sys.Ipv6Addr.parse(host)) is .Ok(v6) {
+        return std.sys.SocketAddr.v6(v6, port)
+    }
+    fail Error { message: "invalid --host '$host': expected IPv4, IPv6, or localhost" }
+}
+
+// ============================================================================
+// OpenAI JSON Request Parsing & Response Formatting
+// ============================================================================
+
+/// Extracts a text content string from an OpenAI message `content` field (string or parts array).
+priv fn extract_message_content(val: std.json.Value) -> str fails { ApiError } {
+    if val.as_str() is .Some(s) {
+        return s
+    }
+    if val.is_array() {
+        let out = std.bytes.Bytes.new()
+        for i in 0..val.len() {
+            let .Some(part) = val.at_view(i) else { continue }
+            if part.get_view("text") is .Some(tv) {
+                if tv.as_str() is .Some(txt) {
+                    out.push_str(txt)
+                }
+            }
+        }
+        return std.text.from_utf8_lossy(out.view_of())
+    }
+    fail ApiError { status: 400, message: "message 'content' must be a string or content-parts array" }
+}
+
+/// Extracts an optional JSON Schema constraint string from OpenAI `response_format`.
+priv fn parse_response_format(rf: std.json.Value) -> Option<str> fails { ApiError } {
+    if rf.is_null() {
+        return .None
+    }
+    if !rf.is_object() {
+        fail ApiError { status: 400, message: "'response_format' must be an object" }
+    }
+    let .Some(tv) = rf.get_view("type") else {
+        fail ApiError { status: 400, message: "'response_format.type' is required" }
+    }
+    let .Some(rf_type) = tv.as_str() else {
+        fail ApiError { status: 400, message: "'response_format.type' must be a string" }
+    }
+    if rf_type == "text" {
+        return .None
+    }
+    if rf_type == "json_object" {
+        return .Some(r#"{"type":"object"}"#)
+    }
+    if rf_type == "json_schema" {
+        let .Some(js_obj) = rf.get_view("json_schema") else {
+            fail ApiError { status: 400, message: "'response_format.json_schema' is required" }
+        }
+        if !js_obj.is_object() {
+            fail ApiError { status: 400, message: "'response_format.json_schema' must be an object" }
+        }
+        let .Some(schema) = js_obj.get_view("schema") else {
+            fail ApiError { status: 400, message: "'response_format.json_schema.schema' is required" }
+        }
+        if !schema.is_object() {
+            fail ApiError { status: 400, message: "'response_format.json_schema.schema' must be an object" }
+        }
+        return .Some(schema.encode())
+    }
+    fail ApiError { status: 400, message: "unsupported response_format.type '$rf_type'" }
+}
+
+/// Parses an OpenAI `/v1/chat/completions` JSON request body into [[ChatCompletionRequest]].
+pub fn parse_chat_completion_request(body: [u8]) -> ChatCompletionRequest fails { ApiError } {
+    let root = std.json.Value.parse_bytes(body) catch {
+        _ => fail ApiError { status: 400, message: "invalid JSON request body" }
+    }
+    if !root.is_object() {
+        fail ApiError { status: 400, message: "request body must be a JSON object" }
+    }
+
+    let .Some(msgs_val) = root.get_view("messages") else {
+        fail ApiError { status: 400, message: "missing required field 'messages'" }
+    }
+    if !msgs_val.is_array() || msgs_val.len() == 0 {
+        fail ApiError { status: 400, message: "'messages' must be a non-empty array" }
+    }
+
+    let messages: Vec<llama.core.ChatMessage> = Vec.with_capacity(msgs_val.len())
+    for i in 0..msgs_val.len() {
+        let .Some(item) = msgs_val.at_view(i) else {
+            fail ApiError { status: 400, message: "invalid message entry at index $i" }
+        }
+        if !item.is_object() {
+            fail ApiError { status: 400, message: "message at index $i must be an object" }
+        }
+        let .Some(rv) = item.get_view("role") else {
+            fail ApiError { status: 400, message: "message at index $i is missing 'role'" }
+        }
+        let .Some(role_str) = rv.as_str() else {
+            fail ApiError { status: 400, message: "message 'role' must be a string" }
+        }
+        let .Some(role) = llama.core.Role.from_str(role_str) else {
+            fail ApiError { status: 400, message: "unsupported message role '$role_str'" }
+        }
+        let .Some(cv) = item.get_view("content") else {
+            fail ApiError { status: 400, message: "message at index $i is missing 'content'" }
+        }
+        let content = extract_message_content(cv)?
+        messages.push(llama.core.ChatMessage { role, content: move content })
+    }
+
+    let sampler = llama.core.SamplerConfig {}
+
+    if root.get_view("temperature") is .Some(v) && !v.is_null() {
+        let .Some(t) = v.as_f64() else {
+            fail ApiError { status: 400, message: "'temperature' must be a finite number" }
+        }
+        if t < 0.0 || !t.is_finite() {
+            fail ApiError { status: 400, message: "'temperature' must be >= 0" }
+        }
+        sampler.temperature = t.to_f32()
+    }
+
+    if root.get_view("top_p") is .Some(v) && !v.is_null() {
+        let .Some(p) = v.as_f64() else {
+            fail ApiError { status: 400, message: "'top_p' must be a finite number" }
+        }
+        if p <= 0.0 || p > 1.0 || !p.is_finite() {
+            fail ApiError { status: 400, message: "'top_p' must be in (0, 1]" }
+        }
+        sampler.top_p = p.to_f32()
+    }
+
+    if root.get_view("top_k") is .Some(v) && !v.is_null() {
+        let .Some(k) = v.as_u64() else {
+            fail ApiError { status: 400, message: "'top_k' must be a non-negative integer" }
+        }
+        sampler.top_k = k
+    }
+
+    if root.get_view("min_p") is .Some(v) && !v.is_null() {
+        let .Some(mp) = v.as_f64() else {
+            fail ApiError { status: 400, message: "'min_p' must be a finite number" }
+        }
+        if mp < 0.0 || mp > 1.0 || !mp.is_finite() {
+            fail ApiError { status: 400, message: "'min_p' must be in [0, 1]" }
+        }
+        sampler.min_p = mp.to_f32()
+    }
+
+    if root.get_view("repeat_penalty") is .Some(v) && !v.is_null() {
+        let .Some(rp) = v.as_f64() else {
+            fail ApiError { status: 400, message: "'repeat_penalty' must be a finite number" }
+        }
+        if rp < 0.0 || !rp.is_finite() {
+            fail ApiError { status: 400, message: "'repeat_penalty' must be >= 0" }
+        }
+        sampler.repeat_penalty = rp.to_f32()
+    }
+
+    if root.get_view("seed") is .Some(v) && !v.is_null() {
+        let .Some(s) = v.as_u64() else {
+            fail ApiError { status: 400, message: "'seed' must be a non-negative integer" }
+        }
+        sampler.seed = s
+    }
+
+    let max_tokens = DEFAULT_MAX_TOKENS
+    if root.get_view("max_tokens") is .Some(v) && !v.is_null() {
+        let .Some(m) = v.as_u64() else {
+            fail ApiError { status: 400, message: "'max_tokens' must be a non-negative integer" }
+        }
+        max_tokens = m
+    } else if root.get_view("max_completion_tokens") is .Some(v) && !v.is_null() {
+        let .Some(m) = v.as_u64() else {
+            fail ApiError { status: 400, message: "'max_completion_tokens' must be a non-negative integer" }
+        }
+        max_tokens = m
+    }
+
+    let stream = false
+    if root.get_view("stream") is .Some(v) && !v.is_null() {
+        let .Some(b) = v.as_bool() else {
+            fail ApiError { status: 400, message: "'stream' must be a boolean" }
+        }
+        stream = b
+    }
+
+    let json_schema: Option<str> = match root.get_view("response_format") {
+        .Some(rf) => parse_response_format(rf)?,
+        .None => .None,
+    }
+
+    ChatCompletionRequest {
+        messages: move messages,
+        sampler,
+        max_tokens,
+        stream,
+        json_schema: move json_schema,
+    }
+}
+
+/// Formats the `GET /health` JSON payload.
+pub fn format_health_json() -> str {
+    r#"{"status":"ok"}"#
+}
+
+/// Formats the `GET /v1/models` JSON payload for `model_name`.
+pub fn format_models_json(model_name: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("object", "list")
+    w.key("data")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", model_name)
+    w.field_str("object", "model")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Formats an OpenAI-compatible error JSON payload.
+pub fn format_error_json(message: str, err_type: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.field_str("message", message)
+    w.field_str("type", err_type)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Formats a non-streaming `POST /v1/chat/completions` JSON response.
+pub fn format_completion_json(
+    id: str,
+    created: u64,
+    model_name: str,
+    content: str,
+    finish_reason: str,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("object", "chat.completion")
+    w.field_u64("created", created)
+    w.field_str("model", model_name)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("message")
+    w.begin_object()
+    w.field_str("role", "assistant")
+    w.field_str("content", content)
+    w.end_object()
+    w.field_str("finish_reason", finish_reason)
+    w.end_object()
+    w.end_array()
+    w.key("usage")
+    w.begin_object()
+    w.field_u64("prompt_tokens", prompt_tokens)
+    w.field_u64("completion_tokens", completion_tokens)
+    w.field_u64("total_tokens", prompt_tokens + completion_tokens)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+/// Formats one streaming `chat.completion.chunk` JSON payload (without `data: ` framing).
+pub fn format_sse_chunk_json(
+    id: str,
+    created: u64,
+    model_name: str,
+    content: Option<str>,
+    finish_reason: Option<str>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("id", id)
+    w.field_str("object", "chat.completion.chunk")
+    w.field_u64("created", created)
+    w.field_str("model", model_name)
+    w.key("choices")
+    w.begin_array()
+    w.begin_object()
+    w.field_u64("index", 0)
+    w.key("delta")
+    w.begin_object()
+    if content is .Some(c) {
+        w.field_str("content", c)
+    }
+    w.end_object()
+    match finish_reason {
+        .Some(reason) => w.field_str("finish_reason", reason),
+        .None => w.field_null("finish_reason"),
+    }
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+// ============================================================================
+// HTTP/1.1 Framing, CORS, and Streaming SSE Transport
+// ============================================================================
+
+/// Parsed incoming HTTP/1.1 request ready for route dispatch.
+priv struct IncomingRequest {
+    method: http.Method,
+    path: str,
+    body: std.bytes.Bytes,
+}
+
+/// Result of reading one HTTP/1.1 request from a client socket.
+priv enum ReadReqOutcome {
+    Ok(IncomingRequest),
+    Refused { status: u16 },
+    Closed,
+}
+
+/// Appends standard permissive CORS headers to a buffered [[http.Response]].
+priv fn with_cors(move resp: http.Response) -> http.Response {
+    resp
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+}
+
+/// Builds a JSON [[http.Response]] carrying CORS headers.
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    let resp = http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: http.Body.Text(body),
+    }
+    with_cors(move resp)
+}
+
+/// Sends a buffered [[http.Response]] over `fd` and closes the response cleanly.
+priv fn send_response(
+    fd: std.os.Fd,
+    move resp: http.Response,
+    date: [u8],
+    head_only: bool,
+) needs { std.sys.Net, std.sys.Stdio } {
+    let tx = std.bytes.Bytes.with_capacity(512)
+    let mode = if head_only { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+    http.write_response(mut tx, move resp, date, true, mode)
+    if (try std.sys.Net.send(fd, tx.view_of())) is .Err(err) {
+        std.sys.Stdio.eprintln("serve write error: $err")
+    }
+}
+
+/// Reads one HTTP/1.1 request (supporting both `Content-Length` and `Transfer-Encoding: chunked`).
+priv fn read_http_request(fd: std.os.Fd) -> ReadReqOutcome needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let scan: u64 = 0
+    let head_end: u64 = 0
+
+    // 1. Read request head up to CRLFCRLF.
+    loop {
+        if (try http.scan_head(rx.view_of(), mut scan)) is .Ok(end) {
+            head_end = end
+            break
+        }
+        if rx.len() >= http.MAX_HEAD {
+            return .Refused { status: 431 }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut rx, NET_READ_CHUNK) catch {
+            std.sys.IoError { .. } => return .Closed
+        }
+        if n == 0 {
+            return .Closed
+        }
+    }
+
+    let head = http.parse_head(rx.view_of(), head_end) catch {
+        http.Rejected { status, .. } => return .Refused { status }
+    }
+
+    if head.expect_continue {
+        if (try std.sys.Net.send(fd, b"HTTP/1.1 100 Continue\r\n\r\n")) is .Err(_) {
+            return .Closed
+        }
+    }
+
+    let path = http.path(rx.view_of(), head)
+    let body = std.bytes.Bytes.new()
+
+    // 2. Read request body (chunked or Content-Length).
+    if head.chunked {
+        let dec = http.ChunkedDecoder.new()
+        let cursor = head_end
+        loop {
+            if cursor < rx.len() {
+                let used = dec.feed(rx.view_range(cursor, rx.len()), mut body) catch {
+                    http.BadReply { .. } => return .Refused { status: 400 }
+                }
+                cursor += used
+                if body.len() > MAX_REQ_BODY {
+                    return .Refused { status: 413 }
+                }
+            }
+            if dec.is_done() {
+                break
+            }
+            if cursor >= rx.len() {
+                rx.clear()
+                cursor = 0
+            }
+            let n = std.sys.Net.recv_upto(fd, mut rx, NET_READ_CHUNK) catch {
+                std.sys.IoError { .. } => return .Closed
+            }
+            if n == 0 {
+                return .Refused { status: 400 }
+            }
+        }
+    } else if head.content_length > 0 {
+        if head.content_length > MAX_REQ_BODY {
+            return .Refused { status: 413 }
+        }
+        let need = head_end + head.content_length
+        while rx.len() < need {
+            let rem = need - rx.len()
+            let want = std.num.min(rem, NET_READ_CHUNK)
+            let n = std.sys.Net.recv_upto(fd, mut rx, want) catch {
+                std.sys.IoError { .. } => return .Closed
+            }
+            if n == 0 {
+                return .Refused { status: 400 }
+            }
+        }
+        body.push_bytes(rx.view_range(head_end, need))
+    }
+
+    .Ok(IncomingRequest { method: head.method, path: move path, body: move body })
+}
+
+priv fn wall_epoch_secs() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let secs = std.i64.div_floor(ts.ns, 1_000_000_000)
+    if secs < 0 { 0 } else { secs.to_u64() }
+}
+
+priv fn stop_reason_finish(reason: llama.core.StopReason) -> str {
+    match reason {
+        .Eos | .GrammarTerminated => "stop",
+        .ContextFull => "length",
+    }
+}
+
+/// Handles `POST /v1/chat/completions` in buffered (`stream: false`) or token-by-token SSE
+/// (`stream: true`) mode.
+priv fn handle_chat_completions(
+    fd: std.os.Fd,
+    body: [u8],
+    date: [u8],
+    req_id: u64,
+    mut sess: llama.core.Session,
+    data: [u8],
+) needs { llama.core.Compute, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let req = parse_chat_completion_request(body) catch {
+        ApiError { status, message } => {
+            send_response(fd, json_response(status, format_error_json(message, "invalid_request_error")), date, false)
+            return
+        }
+    }
+
+    sess.clear_constraint()
+    sess.set_sampler(req.sampler)
+    sess.reset(req.sampler.seed)
+
+    if req.json_schema is .Some(schema) {
+        if (try sess.set_constraint(.JsonSchema, schema)) is .Err(err) {
+            let msg = format_core_error(err)
+            send_response(fd, json_response(400, format_error_json(msg, "invalid_request_error")), date, false)
+            return
+        }
+    }
+
+    let prompt_tokens = sess.prefill_chat(data, req.messages) catch {
+        err => {
+            let msg = format_core_error(err)
+            send_response(fd, json_response(400, format_error_json(msg, "invalid_request_error")), date, false)
+            return
+        }
+    }
+
+    let cmpl_id = "chatcmpl-$req_id"
+    let created = wall_epoch_secs()
+    let model_name = sess.config.name.clone()
+
+    if !req.stream {
+        let out = std.bytes.Bytes.with_capacity(256)
+        let completion_tokens: u64 = 0
+        let finish_reason = "length"
+        for _ in 0..req.max_tokens {
+            let step = sess.step(data) catch {
+                err => {
+                    let msg = format_core_error(err)
+                    send_response(fd, json_response(500, format_error_json(msg, "server_error")), date, false)
+                    return
+                }
+            }
+            match step {
+                .Token { text, .. } => {
+                    completion_tokens += 1
+                    out.push_str(text)
+                }
+                .Done { reason, trailing } => {
+                    out.push_str(trailing)
+                    finish_reason = stop_reason_finish(reason)
+                    break
+                }
+            }
+        }
+        let trailing = sess.decoder.flush()
+        if !trailing.is_empty() {
+            out.push_str(trailing)
+        }
+        let content = std.text.from_utf8_lossy(out.view_of())
+        let payload = format_completion_json(
+            cmpl_id,
+            created,
+            model_name,
+            content,
+            finish_reason,
+            prompt_tokens,
+            completion_tokens,
+        )
+        send_response(fd, json_response(200, move payload), date, false)
+        return
+    }
+
+    // Streaming SSE mode: flush HTTP response headers immediately, then one SSE event per token.
+    let tx = std.bytes.Bytes.with_capacity(512)
+    let rw = http.begin_response(mut tx, 200u16, date)
+    let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Origin", "*")
+    let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+    let _ = http.push_header(mut tx, rw, "Access-Control-Allow-Headers", "Content-Type, Authorization")
+    let sw = http.SseWriter.from_response(mut tx, move rw)
+    defer sw.finish()
+
+    if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+        return
+    }
+
+    let finish_reason = "length"
+    for _ in 0..req.max_tokens {
+        let step = sess.step(data) catch {
+            err => {
+                std.sys.Stdio.eprintln("serve stream error: ${format_core_error(err)}")
+                return
+            }
+        }
+        match step {
+            .Token { text, .. } => {
+                if !text.is_empty() {
+                    let chunk = format_sse_chunk_json(cmpl_id, created, model_name, .Some(text), .None)
+                    tx.clear()
+                    sw.send(mut tx, chunk)
+                    if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+                        return
+                    }
+                }
+            }
+            .Done { reason, trailing } => {
+                if !trailing.is_empty() {
+                    let chunk = format_sse_chunk_json(cmpl_id, created, model_name, .Some(trailing), .None)
+                    tx.clear()
+                    sw.send(mut tx, chunk)
+                    if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+                        return
+                    }
+                }
+                finish_reason = stop_reason_finish(reason)
+                break
+            }
+        }
+    }
+
+    let trailing_end = sess.decoder.flush()
+    if !trailing_end.is_empty() {
+        let chunk = format_sse_chunk_json(cmpl_id, created, model_name, .Some(trailing_end), .None)
+        tx.clear()
+        sw.send(mut tx, chunk)
+        if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+            return
+        }
+    }
+
+    let final_chunk = format_sse_chunk_json(cmpl_id, created, model_name, .None, .Some(finish_reason))
+    tx.clear()
+    sw.send(mut tx, final_chunk)
+    sw.send(mut tx, "[DONE]")
+    if (try std.sys.Net.send(fd, tx.view_of())) is .Err(err) {
+        std.sys.Stdio.eprintln("serve stream final write error: $err")
+    }
+}
+
+/// Dispatches a single accepted client socket.
+priv fn handle_connection(
+    fd: std.os.Fd,
+    mut req_counter: u64,
+    mut date_cache: http.DateCache,
+    mut sess: llama.core.Session,
+    data: [u8],
+) needs { llama.core.Compute, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let date = date_cache.header(std.sys.Clock.wall())
+    let req = match read_http_request(fd) {
+        .Ok(r) => move r,
+        .Refused { status } => {
+            send_response(fd, json_response(status, format_error_json(http.reason(status), "invalid_request_error")), date, false)
+            return
+        }
+        .Closed => return,
+    }
+
+    if req.method is .Options {
+        let resp = with_cors(http.Response.no_content()).with_header("Access-Control-Max-Age", "86400")
+        send_response(fd, move resp, date, false)
+        return
+    }
+
+    let is_head = req.method is .Head
+
+    if req.path == "/health" {
+        if req.method is .Get || is_head {
+            send_response(fd, json_response(200, format_health_json()), date, is_head)
+        } else {
+            let resp = with_cors(http.Response.wrong_method("GET, HEAD, OPTIONS"))
+            send_response(fd, move resp, date, false)
+        }
+        return
+    }
+
+    if req.path == "/v1/models" {
+        if req.method is .Get || is_head {
+            send_response(fd, json_response(200, format_models_json(sess.config.name)), date, is_head)
+        } else {
+            let resp = with_cors(http.Response.wrong_method("GET, HEAD, OPTIONS"))
+            send_response(fd, move resp, date, false)
+        }
+        return
+    }
+
+    if req.path == "/v1/chat/completions" {
+        if req.method is .Post {
+            req_counter += 1
+            handle_chat_completions(fd, req.body.view_of(), date, req_counter, mut sess, data)
+        } else {
+            let resp = with_cors(http.Response.wrong_method("POST, OPTIONS"))
+            send_response(fd, move resp, date, false)
+        }
+        return
+    }
+
+    send_response(fd, json_response(404, format_error_json("not found", "invalid_request_error")), date, is_head)
+}
+
+/// Runs the OpenAI-compatible HTTP/1.1 + SSE accept loop until `SIGINT` or `SIGTERM`.
+priv fn serve_loop(
+    listener: std.os.Fd,
+    mut sess: llama.core.Session,
+    data: [u8],
+) needs { llama.core.Compute, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: POLL_LISTENER },
+        std.sys.Interest.of(.Readable),
+    )?
+    if std.sys.Signals.poll_fd(signals) is .Some(sfd) {
+        std.sys.Poll.register_fd(
+            mut poller,
+            sfd,
+            std.sys.Token { raw: POLL_SIGNALS },
+            std.sys.Interest.of(.Readable),
+        )?
+    }
+
+    let events: Vec<std.sys.PollEvent> = []
+    let date_cache = http.DateCache.new()
+    let req_counter: u64 = 0
+
+    loop {
+        if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) {
+            break
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000))?
+        let stop = false
+        for i in 0..events.len() {
+            if events[i].token.raw == POLL_SIGNALS {
+                if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) {
+                    stop = true
+                }
+            }
+        }
+        if stop {
+            break
+        }
+        for i in 0..events.len() {
+            if events[i].token.raw != POLL_LISTENER {
+                continue
+            }
+            loop {
+                let peer: std.os.Fd = match (try std.sys.Net.accept(listener)) {
+                    .Ok(fd) => move fd,
+                    .Err(e) => {
+                        if e.kind is std.sys.IoKind.WouldBlock || e.is_interrupted() {
+                            break
+                        }
+                        fail e
+                    }
+                }
+                defer std.sys.Net.close_quiet(move peer)
+                if (try std.sys.Net.set_nonblocking(peer, false)) is .Err(err) {
+                    std.sys.Stdio.eprintln("serve socket error: $err")
+                    continue
+                }
+                handle_connection(peer, mut req_counter, mut date_cache, mut sess, data)
+            }
+        }
+    }
+}
+
+/// Entry point for `llama.blood serve`: mmaps the GGUF model, initializes [[llama.core.Session]],
+/// binds the TCP listener, and serves OpenAI-compatible HTTP/1.1 + SSE requests.
+pub fn run_serve(options: ServeOptions)
+    needs { llama.core.Compute, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals }
+    fails { Error, std.sys.IoError }
+{
+    let bind_addr = parse_bind_addr(options.host, options.port)?
+
+    let t0 = std.sys.Clock.now()
+    let mm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(options.model))?
+    defer { let _ = try std.ReadMap.close(move mm) }
+    let data = mm.view_of()
+
+    let sess = llama.core.Session.from_gguf(data, options.ctx, llama.core.SamplerConfig {}) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let load_ns = std.sys.Clock.now() - t0
+
+    let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound_port = std.sys.Net.local_port(listener)?
+
+    let mode = if options.serial { "serial" } else { "parallel" }
+    std.sys.Stdio.eprintln(
+        "llama.blood serve listening on http://${options.host}:$bound_port (model=${sess.config.name}, ctx=${sess.config.max_seq_len}, compute=$mode, loaded in ${fmt_ms(load_ns)} ms)"
+    )
+
+    serve_loop(listener, mut sess, data)?
+    std.sys.Stdio.eprintln("llama.blood serve shutting down.")
+}

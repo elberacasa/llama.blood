@@ -1,0 +1,297 @@
+/// Unit tests for `llama.cli` argument parsing, OpenAI request decoding, JSON Schema extraction,
+/// and OpenAI completion / SSE chunk JSON formatting.
+namespace llama.cli
+
+// ============================================================================
+// CLI Argument Parsing Tests
+// ============================================================================
+
+test "parse_cli handles help, version, and empty argv" {
+    assert parse_cli([])? == .Help { topic: .None }
+    assert parse_cli(["-h"])? == .Help { topic: .None }
+    assert parse_cli(["--help"])? == .Help { topic: .None }
+    assert parse_cli(["help", "run"])? == .Help { topic: .Some("run") }
+    assert parse_cli(["run", "--help"])? == .Help { topic: .Some("run") }
+    assert parse_cli(["-V"])? == .Version
+    assert parse_cli(["--version"])? == .Version
+}
+
+test "parse_cli parses inspect subcommand and rejects invalid flags" {
+    match parse_cli(["inspect", "models/tiny.gguf"])? {
+        .Inspect(opts) => assert opts.model == "models/tiny.gguf",
+        _ => assert false,
+    }
+    assert (try parse_cli(["inspect"])) is .Err(_)
+    assert (try parse_cli(["inspect", "a.gguf", "b.gguf"])) is .Err(_)
+    assert (try parse_cli(["inspect", "--bogus", "a.gguf"])) is .Err(_)
+}
+
+test "parse_cli parses run defaults and all flag overrides" {
+    match parse_cli(["run", "m.gguf", "-p", "Hello"])? {
+        .Run(opts) => {
+            assert opts.model == "m.gguf"
+            assert opts.prompt == .Some("Hello")
+            assert !opts.read_stdin
+            assert !opts.chat
+            assert opts.max_tokens == 256
+            assert opts.ctx == 2048
+            assert opts.sampler.top_k == 40
+            assert opts.sampler.seed == 42
+            assert !opts.serial
+            assert !opts.stats
+            assert opts.constraint is .None
+        }
+        _ => assert false,
+    }
+
+    let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"}}}"#
+    match parse_cli([
+        "run",
+        "m.gguf",
+        "--prompt=Tell me",
+        "--system", "Be concise.",
+        "--chat",
+        "-n", "64",
+        "--temp", "0.25",
+        "--top-k=16",
+        "--top-p", "0.85",
+        "--min-p", "0.1",
+        "--repeat-penalty", "1.2",
+        "--seed", "99",
+        "--ctx", "4096",
+        "--json-schema", schema.clone(),
+        "--serial",
+        "--stats",
+    ])? {
+        .Run(opts) => {
+            assert opts.model == "m.gguf"
+            assert opts.prompt == .Some("Tell me")
+            assert opts.system == .Some("Be concise.")
+            assert opts.chat
+            assert opts.max_tokens == 64
+            assert opts.sampler.temperature == 0.25f32
+            assert opts.sampler.top_k == 16
+            assert opts.sampler.top_p == 0.85f32
+            assert opts.sampler.min_p == 0.1f32
+            assert opts.sampler.repeat_penalty == 1.2f32
+            assert opts.sampler.seed == 99
+            assert opts.ctx == 4096
+            assert opts.constraint == .Some(ConstraintArg { kind: .JsonSchema, spec: schema })
+            assert opts.serial
+            assert opts.stats
+        }
+        _ => assert false,
+    }
+}
+
+test "parse_cli run supports --stdin, --regex, and --greedy shorthand" {
+    match parse_cli(["run", "m.gguf", "--stdin", "--greedy", "--regex", "[0-9]+"])? {
+        .Run(opts) => {
+            assert opts.read_stdin
+            assert opts.prompt is .None
+            assert opts.sampler.temperature == 0.0f32
+            assert opts.sampler.top_k == 1
+            assert opts.sampler.repeat_penalty == 1.0f32
+            assert opts.constraint == .Some(ConstraintArg { kind: .Regex, spec: "[0-9]+" })
+        }
+        _ => assert false,
+    }
+}
+
+test "parse_cli run rejects missing prompt, conflicting flags, and bad numbers" {
+    assert (try parse_cli(["run", "m.gguf"])) is .Err(_)
+    assert (try parse_cli(["run", "-p", "hi"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "--stdin"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "--json-schema", "{}", "--regex", "a+"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "--temp", "-0.5"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "--top-p", "1.5"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "--ctx", "0"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "--unknown"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p"])) is .Err(_)
+}
+
+test "parse_cli parses chat, bench, and serve subcommands" {
+    match parse_cli(["chat", "m.gguf", "--system", "Helpful", "--greedy", "--ctx", "1024", "--serial", "--stats"])? {
+        .Chat(opts) => {
+            assert opts.model == "m.gguf"
+            assert opts.system == .Some("Helpful")
+            assert opts.sampler.temperature == 0.0f32
+            assert opts.sampler.top_k == 1
+            assert opts.ctx == 1024
+            assert opts.serial
+            assert opts.stats
+        }
+        _ => assert false,
+    }
+
+    match parse_cli(["bench", "m.gguf", "--prompt-len", "128", "--gen-len=32", "--ctx", "512", "--serial"])? {
+        .Bench(opts) => {
+            assert opts.model == "m.gguf"
+            assert opts.prompt_len == 128
+            assert opts.gen_len == 32
+            assert opts.ctx == 512
+            assert opts.serial
+        }
+        _ => assert false,
+    }
+
+    match parse_cli(["serve", "m.gguf", "--host", "0.0.0.0", "--port", "9090", "--ctx", "4096", "--serial"])? {
+        .Serve(opts) => {
+            assert opts.model == "m.gguf"
+            assert opts.host == "0.0.0.0"
+            assert opts.port == 9090u16
+            assert opts.ctx == 4096
+            assert opts.serial
+        }
+        _ => assert false,
+    }
+
+    assert (try parse_cli(["bench", "m.gguf", "--prompt-len", "0"])) is .Err(_)
+    assert (try parse_cli(["serve", "m.gguf", "--port", "99999"])) is .Err(_)
+    assert (try parse_cli(["serve", "m.gguf", "--host", "not-an-ip"])) is .Err(_)
+    assert (try parse_cli(["nonexistent"])) is .Err(_)
+}
+
+// ============================================================================
+// OpenAI Request Parsing Tests
+// ============================================================================
+
+test "parse_chat_completion_request decodes messages, params, stream, and json_schema" {
+    let payload = r#"{
+        "model": "smollm2",
+        "messages": [
+            {"role": "system", "content": "Respond in JSON."},
+            {"role": "user", "content": "List name and age."}
+        ],
+        "temperature": 0.2,
+        "top_p": 0.95,
+        "max_tokens": 128,
+        "seed": 777,
+        "stream": true,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "person",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "age": {"type": "integer"}
+                    },
+                    "required": ["name", "age"]
+                }
+            }
+        }
+    }"#
+    let req = parse_chat_completion_request(payload)?
+    assert req.messages.len() == 2
+    assert req.messages[0] == llama.core.ChatMessage { role: .System, content: "Respond in JSON." }
+    assert req.messages[1] == llama.core.ChatMessage { role: .User, content: "List name and age." }
+    assert req.sampler.temperature == 0.2f32
+    assert req.sampler.top_p == 0.95f32
+    assert req.max_tokens == 128
+    assert req.sampler.seed == 777
+    assert req.stream
+
+    let .Some(schema_str) = req.json_schema else {
+        assert false
+        return
+    }
+    let parsed_schema = std.json.Value.parse(schema_str)?
+    assert parsed_schema.get("type")?.as_str() == .Some("object")
+    assert parsed_schema.get("properties")?.is_object()
+}
+
+test "parse_chat_completion_request validates malformed inputs cleanly" {
+    assert (try parse_chat_completion_request("not json")) is .Err(_)
+    assert (try parse_chat_completion_request(r#"{}"#)) is .Err(_)
+    assert (try parse_chat_completion_request(r#"{"messages":[]}"#)) is .Err(_)
+    assert (try parse_chat_completion_request(r#"{"messages":[{"role":"wizard","content":"hi"}]}"#)) is .Err(_)
+    assert (try parse_chat_completion_request(r#"{"messages":[{"role":"user","content":"hi"}],"temperature":-1}"#)) is .Err(_)
+    assert (try parse_chat_completion_request(r#"{"messages":[{"role":"user","content":"hi"}],"stream":"yes"}"#)) is .Err(_)
+    assert (try parse_chat_completion_request(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema"}}"#)) is .Err(_)
+}
+
+// ============================================================================
+// OpenAI JSON & SSE Formatting Tests
+// ============================================================================
+
+test "OpenAI health, models, completion, and SSE chunk payloads parse as valid JSON" {
+    let health = std.json.Value.parse(format_health_json())?
+    assert health.get("status")?.as_str() == .Some("ok")
+
+    let models = std.json.Value.parse(format_models_json("SmolLM2 \"135M\""))?
+    assert models.get("object")?.as_str() == .Some("list")
+    let data_arr = models.get("data")?
+    assert data_arr.len() == 1
+    assert data_arr.at(0)?.get("id")?.as_str() == .Some("SmolLM2 \"135M\"")
+    assert data_arr.at(0)?.get("object")?.as_str() == .Some("model")
+
+    let cmpl_str = format_completion_json(
+        "chatcmpl-1",
+        1_700_000_000,
+        "smollm2",
+        "Line 1\n\"quoted\" \\ ok",
+        "stop",
+        12,
+        7,
+    )
+    let cmpl = std.json.Value.parse(cmpl_str)?
+    assert cmpl.get("id")?.as_str() == .Some("chatcmpl-1")
+    assert cmpl.get("object")?.as_str() == .Some("chat.completion")
+    assert cmpl.get("created")?.as_u64() == .Some(1_700_000_000)
+    let c0 = cmpl.get("choices")?.at(0)?
+    assert c0.get("index")?.as_u64() == .Some(0)
+    assert c0.get("message")?.get("role")?.as_str() == .Some("assistant")
+    assert c0.get("message")?.get("content")?.as_str() == .Some("Line 1\n\"quoted\" \\ ok")
+    assert c0.get("finish_reason")?.as_str() == .Some("stop")
+    let usage = cmpl.get("usage")?
+    assert usage.get("prompt_tokens")?.as_u64() == .Some(12)
+    assert usage.get("completion_tokens")?.as_u64() == .Some(7)
+    assert usage.get("total_tokens")?.as_u64() == .Some(19)
+
+    let delta_str = format_sse_chunk_json("chatcmpl-1", 1_700_000_000, "smollm2", .Some("hello\nworld"), .None)
+    let delta = std.json.Value.parse(delta_str)?
+    assert delta.get("object")?.as_str() == .Some("chat.completion.chunk")
+    let d0 = delta.get("choices")?.at(0)?
+    assert d0.get("delta")?.get("content")?.as_str() == .Some("hello\nworld")
+    assert d0.get("finish_reason")?.is_null()
+
+    let end_str = format_sse_chunk_json("chatcmpl-1", 1_700_000_000, "smollm2", .None, .Some("stop"))
+    let end_chunk = std.json.Value.parse(end_str)?
+    assert end_chunk.get("choices")?.at(0)?.get("finish_reason")?.as_str() == .Some("stop")
+
+    let err_str = format_error_json("bad \"schema\"", "invalid_request_error")
+    let err_obj = std.json.Value.parse(err_str)?
+    assert err_obj.get("error")?.get("message")?.as_str() == .Some("bad \"schema\"")
+    assert err_obj.get("error")?.get("type")?.as_str() == .Some("invalid_request_error")
+}
+
+test "parse_chat_completion_request supports json_object, content arrays, and bind addresses" {
+    let payload = r#"{
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Hello "}, {"type": "text", "text": "world"}]}
+        ],
+        "max_completion_tokens": 32,
+        "temperature": 0,
+        "response_format": {"type": "json_object"}
+    }"#
+    let req = parse_chat_completion_request(payload)?
+    assert req.messages.len() == 1
+    assert req.messages[0].content == "Hello world"
+    assert req.max_tokens == 32
+    assert req.sampler.temperature == 0.0f32
+    assert !req.stream
+    assert req.json_schema == .Some(r#"{"type":"object"}"#)
+
+    let _ = parse_bind_addr("127.0.0.1", 8080u16)?
+    let _ = parse_bind_addr("0.0.0.0", 8080u16)?
+    let _ = parse_bind_addr("localhost", 8080u16)?
+    let _ = parse_bind_addr("::1", 8080u16)?
+    assert (try parse_bind_addr("bad host", 8080u16)) is .Err(_)
+
+    assert format_chat_followup(.ChatMl, "next") == "<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n"
+    assert format_chat_followup(.Llama3, "next") == "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nnext<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    assert format_chat_followup(.Mistral, "next") == "</s>[INST] next [/INST]"
+    assert format_chat_followup(.Raw, "next") == "\nnext\n"
+}

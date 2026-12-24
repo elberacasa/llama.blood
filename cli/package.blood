@@ -1,0 +1,13 @@
+/// `llama.cli`: native CLI and OpenAI-compatible SSE server over `llama.core`.
+Package {
+    name: "llama.cli"
+    entry: "llama.cli.main"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "llama.core" }
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

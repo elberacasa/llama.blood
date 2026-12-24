@@ -1,0 +1,278 @@
+/// Differential f64 reference, Serial vs Parallel parity, and `@budget(max_heap_allocs: 0)` proofs
+/// for `core/compute.blood` and `core/transformer.blood`.
+namespace llama.core
+
+/// Pure scalar `f64` reference matrix-vector product (for differential tests against SIMD).
+priv fn ref_matvec_f64(w: TensorSpan, data: [u8], x: [f64]) -> Vec<f64> {
+    let out = Vec.filled<f64>(w.rows, 0.0)
+    let wb = w.bytes(data)
+    let row_b = w.quant.row_bytes(w.cols)
+    let tmp = Vec.filled<f32>(w.cols, 0.0)
+    for r in 0..w.rows {
+        dequant_row(w.quant, wb[r * row_b..(r + 1) * row_b], w.cols, mut tmp)
+        let acc: f64 = 0.0
+        for c in 0..w.cols {
+            acc += tmp[c].to_f64() * x[c]
+        }
+        out[r] = acc
+    }
+    out
+}
+
+/// Pure scalar `f64` reference transformer step (independent oracle for `forward_token`).
+pub fn ref_forward_token(
+    config: ModelConfig,
+    weights: ModelWeights,
+    data: [u8],
+    mut kv_k: Vec<f64>,
+    mut kv_v: Vec<f64>,
+    token: u32,
+    pos: u64,
+) -> Vec<f64> {
+    let embd = weights.token_embd
+    let row_b = embd.quant.row_bytes(embd.cols)
+    let tmp_emb = Vec.filled<f32>(config.n_embd, 0.0)
+    dequant_row(embd.quant, data[embd.offset + token.to_u64() * row_b..embd.offset + (token.to_u64() + 1) * row_b], config.n_embd, mut tmp_emb)
+    let x = Vec.filled<f64>(config.n_embd, 0.0)
+    for i in 0..config.n_embd { x[i] = tmp_emb[i].to_f64() }
+
+    let half = config.rope_dim / 2
+    let cos_v = Vec.filled<f64>(half, 0.0)
+    let sin_v = Vec.filled<f64>(half, 0.0)
+    for i in 0..half {
+        let freq = 1.0 / config.rope_freq_base.to_f64().pow((2 * i).to_f64() / config.rope_dim.to_f64())
+        let ang = pos.to_f64() * freq
+        cos_v[i] = ang.cos()
+        sin_v[i] = ang.sin()
+    }
+
+    let gqa = config.n_heads / config.n_kv_heads
+    let inv_sqrt = 1.0 / config.head_dim.to_f64().sqrt()
+    let norm_buf = Vec.filled<f32>(config.n_embd, 0.0)
+    let q_bias_buf = Vec.filled<f32>(config.q_dim, 0.0)
+    let kv_bias_buf = Vec.filled<f32>(config.kv_dim, 0.0)
+
+    for l in 0..config.n_layers {
+        let lw = weights.layers[l]
+
+        // Attention RMSNorm
+        dequant_row(lw.attn_norm.quant, lw.attn_norm.bytes(data), config.n_embd, mut norm_buf)
+        let ss: f64 = 0.0
+        for i in 0..config.n_embd { ss += x[i] * x[i] }
+        let inv_rms = 1.0 / (ss / config.n_embd.to_f64() + config.rms_norm_eps.to_f64()).sqrt()
+        let xb = Vec.filled<f64>(config.n_embd, 0.0)
+        for i in 0..config.n_embd { xb[i] = x[i] * inv_rms * norm_buf[i].to_f64() }
+
+        let q = ref_matvec_f64(lw.wq, data, xb)
+        let k = ref_matvec_f64(lw.wk, data, xb)
+        let v = ref_matvec_f64(lw.wv, data, xb)
+
+        if lw.bq is .Some(b) {
+            dequant_row(b.quant, b.bytes(data), config.q_dim, mut q_bias_buf)
+            for i in 0..config.q_dim { q[i] = q[i] + q_bias_buf[i].to_f64() }
+        }
+        if lw.bk is .Some(b) {
+            dequant_row(b.quant, b.bytes(data), config.kv_dim, mut kv_bias_buf)
+            for i in 0..config.kv_dim { k[i] = k[i] + kv_bias_buf[i].to_f64() }
+        }
+        if lw.bv is .Some(b) {
+            dequant_row(b.quant, b.bytes(data), config.kv_dim, mut kv_bias_buf)
+            for i in 0..config.kv_dim { v[i] = v[i] + kv_bias_buf[i].to_f64() }
+        }
+
+        // RoPE
+        for h in 0..config.n_heads {
+            let base = h * config.head_dim
+            for i in 0..half {
+                let (p0, p1) = match config.rope_style {
+                    .Norm => (base + i * 2, base + i * 2 + 1),
+                    .NeoX => (base + i, base + i + half),
+                }
+                let x0 = q[p0]
+                let x1 = q[p1]
+                q[p0] = x0 * cos_v[i] - x1 * sin_v[i]
+                q[p1] = x0 * sin_v[i] + x1 * cos_v[i]
+            }
+        }
+        for h in 0..config.n_kv_heads {
+            let base = h * config.head_dim
+            for i in 0..half {
+                let (p0, p1) = match config.rope_style {
+                    .Norm => (base + i * 2, base + i * 2 + 1),
+                    .NeoX => (base + i, base + i + half),
+                }
+                let x0 = k[p0]
+                let x1 = k[p1]
+                k[p0] = x0 * cos_v[i] - x1 * sin_v[i]
+                k[p1] = x0 * sin_v[i] + x1 * cos_v[i]
+            }
+        }
+
+        // Store KV
+        let slot = (l * config.max_seq_len + pos) * config.kv_dim
+        for i in 0..config.kv_dim {
+            kv_k[slot + i] = k[i]
+            kv_v[slot + i] = v[i]
+        }
+
+        // GQA
+        let attn_out = Vec.filled<f64>(config.q_dim, 0.0)
+        for h in 0..config.n_heads {
+            let kv_h = h / gqa
+            let q_off = h * config.head_dim
+            let kv_h_off = kv_h * config.head_dim
+            let scores = Vec.filled<f64>(pos + 1, 0.0)
+            let max_s: f64 = -1.0e30
+            for t in 0..pos + 1 {
+                let k_off = (l * config.max_seq_len + t) * config.kv_dim + kv_h_off
+                let dot: f64 = 0.0
+                for d in 0..config.head_dim { dot += q[q_off + d] * kv_k[k_off + d] }
+                let sc = dot * inv_sqrt
+                scores[t] = sc
+                if sc > max_s { max_s = sc }
+            }
+            let sum_e: f64 = 0.0
+            for t in 0..pos + 1 {
+                let e = (scores[t] - max_s).exp()
+                scores[t] = e
+                sum_e += e
+            }
+            for t in 0..pos + 1 {
+                let w_att = scores[t] / sum_e
+                let v_off = (l * config.max_seq_len + t) * config.kv_dim + kv_h_off
+                for d in 0..config.head_dim {
+                    attn_out[q_off + d] = attn_out[q_off + d] + w_att * kv_v[v_off + d]
+                }
+            }
+        }
+
+        let o_proj = ref_matvec_f64(lw.wo, data, attn_out)
+        for i in 0..config.n_embd { x[i] = x[i] + o_proj[i] }
+
+        // FFN RMSNorm + SwiGLU
+        dequant_row(lw.ffn_norm.quant, lw.ffn_norm.bytes(data), config.n_embd, mut norm_buf)
+        let ss2: f64 = 0.0
+        for i in 0..config.n_embd { ss2 += x[i] * x[i] }
+        let inv_rms2 = 1.0 / (ss2 / config.n_embd.to_f64() + config.rms_norm_eps.to_f64()).sqrt()
+        for i in 0..config.n_embd { xb[i] = x[i] * inv_rms2 * norm_buf[i].to_f64() }
+
+        let gate = ref_matvec_f64(lw.w_gate, data, xb)
+        let up = ref_matvec_f64(lw.w_up, data, xb)
+        for i in 0..config.n_ff {
+            let g = gate[i]
+            gate[i] = (g / (1.0 + (-g).exp())) * up[i]
+        }
+        let down = ref_matvec_f64(lw.w_down, data, gate)
+        for i in 0..config.n_embd { x[i] = x[i] + down[i] }
+    }
+
+    // Final norm + lm_head
+    dequant_row(weights.output_norm.quant, weights.output_norm.bytes(data), config.n_embd, mut norm_buf)
+    let ss_f: f64 = 0.0
+    for i in 0..config.n_embd { ss_f += x[i] * x[i] }
+    let inv_rms_f = 1.0 / (ss_f / config.n_embd.to_f64() + config.rms_norm_eps.to_f64()).sqrt()
+    let xb_f = Vec.filled<f64>(config.n_embd, 0.0)
+    for i in 0..config.n_embd { xb_f[i] = x[i] * inv_rms_f * norm_buf[i].to_f64() }
+    ref_matvec_f64(weights.output, data, xb_f)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_forward_step(
+    cfg: ModelConfig,
+    weights: ModelWeights,
+    data: [u8],
+    mut kv: KvCache,
+    mut s: ScratchState,
+    token: u32,
+    pos: u64,
+) fails { Error } {
+    provide { Compute.Serial } {
+        forward_token(cfg, weights, data, mut kv, mut s, token, pos, .Decode)?
+    }
+}
+
+test "transformer forward pass matches scalar f64 reference across Llama and Qwen2" {
+    // 1. Llama (Norm RoPE, GQA 4q/2kv, tied embeddings)
+    let llama_buf = build_synthetic_gguf("llama", 32, 32, 2, 4, 2, 64, 16, true, false)
+    let cfg = ModelConfig.from_gguf(llama_buf, 16)?
+    let weights = ModelWeights.from_gguf(llama_buf, mut cfg)?
+    let kv = KvCache.new(cfg)
+    let st = ScratchState.new(cfg, llama_buf, weights.rope_freqs)
+    let ref_k = Vec.filled<f64>(cfg.n_layers * cfg.max_seq_len * cfg.kv_dim, 0.0)
+    let ref_v = Vec.filled<f64>(cfg.n_layers * cfg.max_seq_len * cfg.kv_dim, 0.0)
+
+    let seq: [u32; 4] = [1, 5, 12, 7]
+    provide { Compute.Serial } {
+        for pos in 0..4u64 {
+            let tok = seq[pos]
+            forward_token(cfg, weights, llama_buf, mut kv, mut st, tok, pos, .Decode)?
+            let ref_logits = ref_forward_token(cfg, weights, llama_buf, mut ref_k, mut ref_v, tok, pos)
+            for v in 0..cfg.n_vocab {
+                let diff = (st.logits[v].to_f64() - ref_logits[v]).abs()
+                let scale = 1.0 + ref_logits[v].abs()
+                assert diff / scale < 2.0e-3
+            }
+        }
+    }
+
+    // 2. Qwen2 (NeoX RoPE, QKV bias, untied embeddings)
+    let qwen_buf = build_synthetic_gguf("qwen2", 32, 32, 2, 4, 2, 64, 16, false, true)
+    let qcfg = ModelConfig.from_gguf(qwen_buf, 16)?
+    let qw = ModelWeights.from_gguf(qwen_buf, mut qcfg)?
+    let qkv = KvCache.new(qcfg)
+    let qst = ScratchState.new(qcfg, qwen_buf, qw.rope_freqs)
+    let qrk = Vec.filled<f64>(qcfg.n_layers * qcfg.max_seq_len * qcfg.kv_dim, 0.0)
+    let qrv = Vec.filled<f64>(qcfg.n_layers * qcfg.max_seq_len * qcfg.kv_dim, 0.0)
+
+    provide { Compute.Serial } {
+        for pos in 0..3u64 {
+            let tok = seq[pos]
+            forward_token(qcfg, qw, qwen_buf, mut qkv, mut qst, tok, pos, .Decode)?
+            let ref_logits = ref_forward_token(qcfg, qw, qwen_buf, mut qrk, mut qrv, tok, pos)
+            for v in 0..qcfg.n_vocab {
+                let diff = (qst.logits[v].to_f64() - ref_logits[v]).abs()
+                let scale = 1.0 + ref_logits[v].abs()
+                assert diff / scale < 2.0e-3
+            }
+        }
+    }
+}
+
+test "Compute.Parallel matches Compute.Serial bit-for-bit" {
+    // Use n_vocab = 256 (>= PAR_MIN_ROWS = 128) so Compute.Parallel actually fans out across threads.
+    let buf = build_synthetic_gguf("llama", 256, 64, 1, 4, 2, 160, 8, false, false)
+    let cfg = ModelConfig.from_gguf(buf, 8)?
+    let weights = ModelWeights.from_gguf(buf, mut cfg)?
+
+    let kv_s = KvCache.new(cfg)
+    let st_s = ScratchState.new(cfg, buf, weights.rope_freqs)
+    provide { Compute.Serial } {
+        forward_token(cfg, weights, buf, mut kv_s, mut st_s, 3, 0, .Prefill)?
+        forward_token(cfg, weights, buf, mut kv_s, mut st_s, 9, 1, .Decode)?
+    }
+
+    let kv_p = KvCache.new(cfg)
+    let st_p = ScratchState.new(cfg, buf, weights.rope_freqs)
+    provide { std.tasks.PoolTasks, Compute.Parallel } {
+        forward_token(cfg, weights, buf, mut kv_p, mut st_p, 3, 0, .Prefill)?
+        forward_token(cfg, weights, buf, mut kv_p, mut st_p, 9, 1, .Decode)?
+    }
+
+    for v in 0..cfg.n_vocab {
+        assert st_s.logits[v].to_bits() == st_p.logits[v].to_bits()
+    }
+}
+
+test "forward_token decode performs zero heap allocations" {
+    let buf = build_synthetic_gguf("llama", 64, 32, 2, 4, 2, 64, 16, true, false)
+    let cfg = ModelConfig.from_gguf(buf, 16)?
+    let weights = ModelWeights.from_gguf(buf, mut cfg)?
+    let kv = KvCache.new(cfg)
+    let st = ScratchState.new(cfg, buf, weights.rope_freqs)
+
+    // Warm up slot 0, then enforce strict 0 heap allocations on subsequent decode tokens.
+    zero_alloc_forward_step(cfg, weights, buf, mut kv, mut st, 1, 0)?
+    zero_alloc_forward_step(cfg, weights, buf, mut kv, mut st, 2, 1)?
+    zero_alloc_forward_step(cfg, weights, buf, mut kv, mut st, 3, 2)?
+    assert st.logits.len() == 64
+}

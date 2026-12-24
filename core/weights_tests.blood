@@ -1,0 +1,600 @@
+/// Unit tests and reusable synthetic GGUF fixture builder for config, weights, and state.
+namespace llama.core
+
+priv struct SynthTensor {
+    priv name: str,
+    priv n_dims: u32,
+    priv d0: u64,
+    priv d1: u64,
+    priv elem_type: u32,
+    priv offset: u64,
+    priv byte_len: u64,
+    priv fill: f32,
+}
+
+priv fn align_up_32(n: u64) -> u64 {
+    let rem = n & 31
+    if rem == 0 { n } else { n + (32 - rem) }
+}
+
+priv fn push_gguf_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn push_kv_str(mut w: std.bytes.Writer, key: str, val: str) {
+    push_gguf_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    push_gguf_str(mut w, val)
+}
+
+priv fn push_kv_u32(mut w: std.bytes.Writer, key: str, val: u32) {
+    push_gguf_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    w.push_u32_le(val)
+}
+
+priv fn push_kv_f32(mut w: std.bytes.Writer, key: str, val: f32) {
+    push_gguf_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.Float32.to_u32())
+    w.push_u32_le(std.f32.to_bits(val))
+}
+
+priv fn push_kv_tokens(mut w: std.bytes.Writer, n_vocab: u64) {
+    push_gguf_str(mut w, "tokenizer.ggml.tokens")
+    w.push_u32_le(gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    w.push_u64_le(n_vocab)
+    for i in 0..n_vocab {
+        push_gguf_str(mut w, "tok_${i}")
+    }
+}
+
+priv fn add_f32_tensor(
+    mut list: Vec<SynthTensor>,
+    mut cursor: u64,
+    move name: str,
+    n_dims: u32,
+    d0: u64,
+    d1: u64,
+    fill: f32,
+) {
+    let byte_len = d0 * d1 * 4
+    let offset = cursor
+    cursor = align_up_32(cursor + byte_len)
+    list.push(SynthTensor {
+        name: move name,
+        n_dims,
+        d0,
+        d1,
+        elem_type: QuantType.F32.to_ggml(),
+        offset,
+        byte_len,
+        fill,
+    })
+}
+
+priv fn pad_writer_32(mut w: std.bytes.Writer) {
+    let target = align_up_32(w.len())
+    if target > w.len() {
+        w.resize(target, 0u8)
+    }
+}
+
+/// Builds a valid GGUF v3 binary with F32 tensors, 32-byte alignment, and full KV metadata
+/// (including `tokenizer.ggml.tokens`) for unit and integration tests.
+priv fn build_synthetic_gguf(
+    arch_str: str,
+    n_vocab: u64,
+    n_embd: u64,
+    n_layers: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    n_ff: u64,
+    max_seq: u64,
+    tied: bool,
+    with_qkv_bias: bool,
+) -> Vec<u8> {
+    let head_dim = n_embd / n_heads
+    let q_dim = n_heads * head_dim
+    let kv_dim = n_kv_heads * head_dim
+
+    let specs: Vec<SynthTensor> = []
+    let cursor: u64 = 0
+
+    add_f32_tensor(mut specs, mut cursor, "token_embd.weight", 2, n_embd, n_vocab, 0.02)
+    add_f32_tensor(mut specs, mut cursor, "output_norm.weight", 1, n_embd, 1, 1.0)
+    if !tied {
+        add_f32_tensor(mut specs, mut cursor, "output.weight", 2, n_embd, n_vocab, 0.03)
+    }
+    for l in 0..n_layers {
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_norm.weight", 1, n_embd, 1, 1.0)
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_q.weight", 2, n_embd, q_dim, 0.01)
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_k.weight", 2, n_embd, kv_dim, 0.01)
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_v.weight", 2, n_embd, kv_dim, 0.01)
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_output.weight", 2, q_dim, n_embd, 0.01)
+        if with_qkv_bias {
+            add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_q.bias", 1, q_dim, 1, 0.05)
+            add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_k.bias", 1, kv_dim, 1, 0.05)
+            add_f32_tensor(mut specs, mut cursor, "blk.${l}.attn_v.bias", 1, kv_dim, 1, 0.05)
+        }
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.ffn_norm.weight", 1, n_embd, 1, 1.0)
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.ffn_gate.weight", 2, n_embd, n_ff, 0.01)
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.ffn_up.weight", 2, n_embd, n_ff, 0.01)
+        add_f32_tensor(mut specs, mut cursor, "blk.${l}.ffn_down.weight", 2, n_ff, n_embd, 0.01)
+    }
+
+    let w = std.bytes.Writer.new()
+    // Header: magic, version=3, tensor_count, kv_count=12
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(specs.len())
+    w.push_u64_le(12)
+
+    // KV metadata
+    push_kv_str(mut w, "general.architecture", arch_str)
+    push_kv_str(mut w, "general.name", "synthetic-${arch_str}")
+    push_kv_u32(mut w, "${arch_str}.block_count", n_layers.to_u32())
+    push_kv_u32(mut w, "${arch_str}.embedding_length", n_embd.to_u32())
+    push_kv_u32(mut w, "${arch_str}.attention.head_count", n_heads.to_u32())
+    push_kv_u32(mut w, "${arch_str}.attention.head_count_kv", n_kv_heads.to_u32())
+    push_kv_u32(mut w, "${arch_str}.feed_forward_length", n_ff.to_u32())
+    push_kv_u32(mut w, "${arch_str}.context_length", max_seq.to_u32())
+    push_kv_u32(mut w, "${arch_str}.rope.dimension_count", head_dim.to_u32())
+    push_kv_f32(mut w, "${arch_str}.rope.freq_base", 10000.0)
+    push_kv_f32(mut w, "${arch_str}.attention.layer_norm_rms_epsilon", 1e-5)
+    push_kv_tokens(mut w, n_vocab)
+
+    // Tensor descriptors
+    for t in specs {
+        push_gguf_str(mut w, t.name)
+        w.push_u32_le(t.n_dims)
+        w.push_u64_le(t.d0)
+        if t.n_dims == 2 {
+            w.push_u64_le(t.d1)
+        }
+        w.push_u32_le(t.elem_type)
+        w.push_u64_le(t.offset)
+    }
+
+    // Align to 32-byte data section boundary
+    pad_writer_32(mut w)
+    let data_start = w.len()
+
+    // Tensor payloads
+    for t in specs {
+        let abs_off = data_start + t.offset
+        if abs_off > w.len() {
+            w.resize(abs_off, 0u8)
+        }
+        let bits = std.f32.to_bits(t.fill)
+        let n_elems = t.d0 * t.d1
+        for _ in 0..n_elems {
+            w.push_u32_le(bits)
+        }
+        pad_writer_32(mut w)
+    }
+
+    w.into_vec()
+}
+
+/// Builds a minimal synthetic GGUF allowing custom `rope_freqs.weight` or corrupted tensor dims.
+priv fn build_custom_gguf(
+    arch_str: str,
+    rope_freq_factors: Option<[f32]>,
+    bad_wq_cols: Option<u64>,
+    omit_tokens_kv: bool,
+    vocab_kv: Option<u64>,
+) -> Vec<u8> {
+    let n_vocab: u64 = 16
+    let n_embd: u64 = 16
+    let n_layers: u64 = 1
+    let n_heads: u64 = 4
+    let n_kv_heads: u64 = 2
+    let head_dim: u64 = 4
+    let q_dim: u64 = 16
+    let kv_dim: u64 = 8
+    let n_ff: u64 = 32
+    let max_seq: u64 = 16
+
+    let specs: Vec<SynthTensor> = []
+    let cursor: u64 = 0
+    add_f32_tensor(mut specs, mut cursor, "token_embd.weight", 2, n_embd, n_vocab, 0.02)
+    add_f32_tensor(mut specs, mut cursor, "output_norm.weight", 1, n_embd, 1, 1.0)
+    if rope_freq_factors is .Some(rf) {
+        add_f32_tensor(mut specs, mut cursor, "rope_freqs.weight", 1, rf.len(), 1, 1.0)
+    }
+    let wq_cols = bad_wq_cols ?? n_embd
+    add_f32_tensor(mut specs, mut cursor, "blk.0.attn_norm.weight", 1, n_embd, 1, 1.0)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.attn_q.weight", 2, wq_cols, q_dim, 0.01)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.attn_k.weight", 2, n_embd, kv_dim, 0.01)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.attn_v.weight", 2, n_embd, kv_dim, 0.01)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.attn_output.weight", 2, q_dim, n_embd, 0.01)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.ffn_norm.weight", 1, n_embd, 1, 1.0)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.ffn_gate.weight", 2, n_embd, n_ff, 0.01)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.ffn_up.weight", 2, n_embd, n_ff, 0.01)
+    add_f32_tensor(mut specs, mut cursor, "blk.0.ffn_down.weight", 2, n_ff, n_embd, 0.01)
+
+    let kv_count: u64 = 9 + (if omit_tokens_kv { 0 } else { 1 }) + (if vocab_kv.is_some() { 1 } else { 0 })
+
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(specs.len())
+    w.push_u64_le(kv_count)
+
+    push_kv_str(mut w, "general.architecture", arch_str)
+    push_kv_u32(mut w, "${arch_str}.block_count", n_layers.to_u32())
+    push_kv_u32(mut w, "${arch_str}.embedding_length", n_embd.to_u32())
+    push_kv_u32(mut w, "${arch_str}.attention.head_count", n_heads.to_u32())
+    push_kv_u32(mut w, "${arch_str}.attention.head_count_kv", n_kv_heads.to_u32())
+    push_kv_u32(mut w, "${arch_str}.feed_forward_length", n_ff.to_u32())
+    push_kv_u32(mut w, "${arch_str}.context_length", max_seq.to_u32())
+    push_kv_u32(mut w, "${arch_str}.rope.dimension_count", head_dim.to_u32())
+    push_kv_f32(mut w, "${arch_str}.rope.freq_base", 10000.0)
+    if !omit_tokens_kv {
+        push_kv_tokens(mut w, n_vocab)
+    }
+    if vocab_kv is .Some(v) {
+        push_kv_u32(mut w, "${arch_str}.vocab_size", v.to_u32())
+    }
+
+    for t in specs {
+        push_gguf_str(mut w, t.name)
+        w.push_u32_le(t.n_dims)
+        w.push_u64_le(t.d0)
+        if t.n_dims == 2 {
+            w.push_u64_le(t.d1)
+        }
+        w.push_u32_le(t.elem_type)
+        w.push_u64_le(t.offset)
+    }
+
+    pad_writer_32(mut w)
+    let data_start = w.len()
+
+    for t in specs {
+        let abs_off = data_start + t.offset
+        if abs_off > w.len() {
+            w.resize(abs_off, 0u8)
+        }
+        if t.name == "rope_freqs.weight" {
+            if rope_freq_factors is .Some(rf) {
+                for f in rf {
+                    w.push_u32_le(std.f32.to_bits(f))
+                }
+            }
+        } else {
+            let bits = std.f32.to_bits(t.fill)
+            let n_elems = t.d0 * t.d1
+            for _ in 0..n_elems {
+                w.push_u32_le(bits)
+            }
+        }
+        pad_writer_32(mut w)
+    }
+
+    w.into_vec()
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clear_kv_zero_alloc(mut kv: KvCache) {
+    kv.clear()
+}
+
+test "load Llama tied embeddings with max_seq_cap clamping" {
+    let raw = build_synthetic_gguf("llama", 32, 16, 2, 4, 2, 48, 64, true, false)
+    let buf = raw.view_of()
+
+    // Synthetic fixture satisfies strict GGUF validation too.
+    assert gguf.inspect_strict(buf, buf.len()).is_ok()
+
+    let cfg = ModelConfig.from_gguf(buf, 16) catch {
+        _ => { assert false; return }
+    }
+    assert cfg.arch == .Llama
+    assert cfg.rope_style == .Norm
+    assert cfg.name == "synthetic-llama"
+    assert cfg.n_vocab == 32
+    assert cfg.n_embd == 16
+    assert cfg.n_layers == 2
+    assert cfg.n_heads == 4
+    assert cfg.n_kv_heads == 2
+    assert cfg.head_dim == 4
+    assert cfg.q_dim == 16
+    assert cfg.kv_dim == 8
+    assert cfg.n_ff == 48
+    assert cfg.max_seq_len == 16
+    assert cfg.rope_dim == 4
+    assert cfg.rope_freq_base == 10000.0
+    assert approx_eq(cfg.rms_norm_eps, 1e-5, 1e-10)
+    assert !cfg.tied_embeddings
+
+    let weights = ModelWeights.from_gguf(buf, mut cfg) catch {
+        _ => { assert false; return }
+    }
+    assert cfg.tied_embeddings
+    assert weights.output == weights.token_embd
+    assert weights.token_embd.cols == 16
+    assert weights.token_embd.rows == 32
+    assert weights.token_embd.quant == .F32
+    assert weights.output_norm.cols == 16
+    assert weights.output_norm.rows == 1
+    assert weights.rope_freqs == .None
+    assert weights.layers.len() == 2
+    assert weights.layers[0].bq == .None
+    assert weights.layers[0].bk == .None
+    assert weights.layers[0].bv == .None
+    assert weights.layers[1].w_down.cols == 48
+    assert weights.layers[1].w_down.rows == 16
+    // Verify tensor payload slice reads the exact written fill value.
+    let norm_bytes = weights.output_norm.bytes(buf)
+    assert norm_bytes.len() == 16 * 4
+    assert std.f32.from_bits(std.bytes.load_u32_le(norm_bytes, 0)) == 1.0
+}
+
+test "load Llama untied embeddings keeps distinct output weight" {
+    let raw = build_synthetic_gguf("llama", 24, 16, 1, 4, 4, 32, 32, false, false)
+    let buf = raw.view_of()
+
+    let cfg = ModelConfig.from_gguf(buf, 0) catch {
+        _ => { assert false; return }
+    }
+    assert cfg.max_seq_len == 32
+
+    let weights = ModelWeights.from_gguf(buf, mut cfg) catch {
+        _ => { assert false; return }
+    }
+    assert !cfg.tied_embeddings
+    assert weights.output != weights.token_embd
+    assert weights.output.cols == 16
+    assert weights.output.rows == 24
+    let out_bytes = weights.output.bytes(buf)
+    assert approx_eq(std.f32.from_bits(std.bytes.load_u32_le(out_bytes, 0)), 0.03, 1e-7)
+}
+
+test "load Qwen2 with QKV bias and NeoX RoPE" {
+    let raw = build_synthetic_gguf("qwen2", 40, 32, 2, 4, 2, 64, 128, false, true)
+    let buf = raw.view_of()
+
+    let cfg = ModelConfig.from_gguf(buf, 64) catch {
+        _ => { assert false; return }
+    }
+    assert cfg.arch == .Qwen2
+    assert cfg.rope_style == .NeoX
+    assert cfg.max_seq_len == 64
+
+    let weights = ModelWeights.from_gguf(buf, mut cfg) catch {
+        _ => { assert false; return }
+    }
+    assert !cfg.tied_embeddings
+    assert weights.layers.len() == 2
+    for l in 0..2 {
+        let .Some(bq) = weights.layers[l].bq else { assert false; return }
+        let .Some(bk) = weights.layers[l].bk else { assert false; return }
+        let .Some(bv) = weights.layers[l].bv else { assert false; return }
+        assert bq.cols == 32 && bq.rows == 1
+        assert bk.cols == 16 && bk.rows == 1
+        assert bv.cols == 16 && bv.rows == 1
+        let bq_bytes = bq.bytes(buf)
+        assert approx_eq(std.f32.from_bits(std.bytes.load_u32_le(bq_bytes, 0)), 0.05, 1e-7)
+    }
+}
+
+test "config rejects bad magic and unsupported architecture" {
+    let bad: Vec<u8> = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+    let magic_err = try ModelConfig.from_gguf(bad.view_of(), 0)
+    assert magic_err == .Err(.InvalidGguf { status: .BadMagic })
+
+    let mistral = build_synthetic_gguf("gemma3", 16, 16, 1, 4, 2, 32, 16, true, false)
+    let arch_err = try ModelConfig.from_gguf(mistral.view_of(), 0)
+    assert arch_err == .Err(.UnsupportedArch { arch: "gemma3" })
+}
+
+test "weights rejects tensor shape mismatch" {
+    let raw = build_custom_gguf("llama", .None, .Some(8), false, .None)
+    let buf = raw.view_of()
+    let cfg = ModelConfig.from_gguf(buf, 0) catch {
+        _ => { assert false; return }
+    }
+    let res = try ModelWeights.from_gguf(buf, mut cfg)
+    assert res == .Err(.ShapeMismatch { tensor: "blk.0.attn_q.weight" })
+}
+
+test "config n_vocab fallbacks via vocab_size KV and token_embd dims" {
+    // Fallback 1: vocab_size KV when tokenizer.ggml.tokens is absent
+    let raw_kv = build_custom_gguf("llama", .None, .None, true, .Some(16))
+    let cfg_kv = ModelConfig.from_gguf(raw_kv.view_of(), 0) catch {
+        _ => { assert false; return }
+    }
+    assert cfg_kv.n_vocab == 16
+    assert cfg_kv.name == "unnamed"
+
+    // Fallback 2: token_embd.weight dims[1] when both tokens array and vocab_size are absent
+    let raw_tensor = build_custom_gguf("llama", .None, .None, true, .None)
+    let cfg_t = ModelConfig.from_gguf(raw_tensor.view_of(), 0) catch {
+        _ => { assert false; return }
+    }
+    assert cfg_t.n_vocab == 16
+}
+
+test "ScratchState sizes, Q8ActBuf rounding, KvCache clear, and RoPE table values" {
+    let raw = build_synthetic_gguf("llama", 20, 16, 2, 4, 2, 24, 8, true, false)
+    let buf = raw.view_of()
+    let cfg = ModelConfig.from_gguf(buf, 0) catch {
+        _ => { assert false; return }
+    }
+    let weights = ModelWeights.from_gguf(buf, mut cfg) catch {
+        _ => { assert false; return }
+    }
+
+    // KvCache sizing, slot_offset, and zero-alloc clear
+    let kv = KvCache.new(cfg)
+    assert kv.keys.len() == 2 * 8 * 8
+    assert kv.values.len() == 2 * 8 * 8
+    assert kv.slot_offset(1, 3) == (1 * 8 + 3) * 8
+    kv.keys[5] = 1.5f32.to_f16()
+    kv.values[5] = -2.0f32.to_f16()
+    clear_kv_zero_alloc(mut kv)
+    assert kv.keys[5].to_f32() == 0.0
+    assert kv.values[5].to_f32() == 0.0
+
+    // ScratchState buffer sizing: max(16, 16, 24) = 24 -> rounded up to 32
+    let st = ScratchState.new(cfg, buf, weights.rope_freqs)
+    assert st.x.len() == 16
+    assert st.xb.len() == 16
+    assert st.xb2.len() == 16
+    assert st.q.len() == 16
+    assert st.k.len() == 8
+    assert st.v.len() == 8
+    assert st.att.len() == 4 * 8
+    assert st.hb.len() == 24
+    assert st.hb2.len() == 24
+    assert st.logits.len() == 20
+    assert st.q8_act.qs.len() == 32
+    assert st.q8_act.scales.len() == 1
+    assert st.q8_act.bsums.len() == 1
+    assert st.q8_act.len == 0
+
+    // RoPE table correctness (rope_dim = 4 => half = 2, base = 10000.0):
+    // i = 0 => freq = 10000^(-0/4) = 1.0
+    // i = 1 => freq = 10000^(-2/4) = 0.01
+    let half: u64 = 2
+    assert st.rope_cos.len() == 8 * half
+    assert st.rope_sin.len() == 8 * half
+
+    // pos = 0 => angle = 0.0 => cos = 1.0, sin = 0.0
+    assert st.rope_cos[0] == 1.0
+    assert st.rope_sin[0] == 0.0
+    assert st.rope_cos[1] == 1.0
+    assert st.rope_sin[1] == 0.0
+
+    // pos = 1 => angles 1.0 and 0.01
+    assert approx_eq(st.rope_cos[half + 0], 1.0f32.cos(), 1e-6)
+    assert approx_eq(st.rope_sin[half + 0], 1.0f32.sin(), 1e-6)
+    assert approx_eq(st.rope_cos[half + 1], 0.01f32.cos(), 1e-6)
+    assert approx_eq(st.rope_sin[half + 1], 0.01f32.sin(), 1e-6)
+
+    // pos = 3 => angles 3.0 and 0.03
+    assert approx_eq(st.rope_cos[3 * half + 0], 3.0f32.cos(), 1e-6)
+    assert approx_eq(st.rope_sin[3 * half + 0], 3.0f32.sin(), 1e-6)
+    assert approx_eq(st.rope_cos[3 * half + 1], 0.03f32.cos(), 1e-6)
+    assert approx_eq(st.rope_sin[3 * half + 1], 0.03f32.sin(), 1e-6)
+}
+
+test "ScratchState applies optional rope_freqs.weight scaling factors" {
+    let factors: [f32; 2] = [2.0, 4.0]
+    let raw = build_custom_gguf("llama", .Some(factors), .None, false, .None)
+    let buf = raw.view_of()
+    let cfg = ModelConfig.from_gguf(buf, 0) catch {
+        _ => { assert false; return }
+    }
+    let weights = ModelWeights.from_gguf(buf, mut cfg) catch {
+        _ => { assert false; return }
+    }
+    assert weights.rope_freqs.is_some()
+
+    let st = ScratchState.new(cfg, buf, weights.rope_freqs)
+    let half: u64 = 2
+    // pos = 1:
+    // i = 0 => freq = 1.0 / 2.0 = 0.5
+    // i = 1 => freq = 0.01 / 4.0 = 0.0025
+    assert approx_eq(st.rope_cos[half + 0], 0.5f32.cos(), 1e-6)
+    assert approx_eq(st.rope_sin[half + 0], 0.5f32.sin(), 1e-6)
+    assert approx_eq(st.rope_cos[half + 1], 0.0025f32.cos(), 1e-6)
+    assert approx_eq(st.rope_sin[half + 1], 0.0025f32.sin(), 1e-6)
+}
+
+test "weights rejects missing tensor and unsupported quant type" {
+    // Build a valid GGUF header with valid config KVs and zero tensors -> MissingTensor
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(7)
+    push_kv_str(mut w, "general.architecture", "llama")
+    push_kv_u32(mut w, "llama.block_count", 1)
+    push_kv_u32(mut w, "llama.embedding_length", 32)
+    push_kv_u32(mut w, "llama.attention.head_count", 4)
+    push_kv_u32(mut w, "llama.feed_forward_length", 64)
+    push_kv_u32(mut w, "llama.vocab_size", 8)
+    push_kv_u32(mut w, "llama.context_length", 16)
+    pad_writer_32(mut w)
+    let raw_empty = w.into_vec()
+    let cfg = ModelConfig.from_gguf(raw_empty.view_of(), 0) catch {
+        _ => { assert false; return }
+    }
+    let missing = try ModelWeights.from_gguf(raw_empty.view_of(), mut cfg)
+    assert missing == .Err(.MissingTensor { name: "token_embd.weight" })
+
+    // Build a GGUF whose token_embd.weight uses Q4_1 (ggml_type = 3, valid GGUF, unsupported quant)
+    let wq = std.bytes.Writer.new()
+    wq.push_u32_le(gguf.MAGIC_LE)
+    wq.push_u32_le(3)
+    wq.push_u64_le(1)
+    wq.push_u64_le(7)
+    push_kv_str(mut wq, "general.architecture", "llama")
+    push_kv_u32(mut wq, "llama.block_count", 1)
+    push_kv_u32(mut wq, "llama.embedding_length", 32)
+    push_kv_u32(mut wq, "llama.attention.head_count", 4)
+    push_kv_u32(mut wq, "llama.feed_forward_length", 64)
+    push_kv_u32(mut wq, "llama.vocab_size", 8)
+    push_kv_u32(mut wq, "llama.context_length", 16)
+    // Tensor: token_embd.weight [32, 8], Q4_1 (type 3 => 20 bytes / 32 elems => 160 bytes)
+    push_gguf_str(mut wq, "token_embd.weight")
+    wq.push_u32_le(2)
+    wq.push_u64_le(32)
+    wq.push_u64_le(8)
+    wq.push_u32_le(3)
+    wq.push_u64_le(0)
+    pad_writer_32(mut wq)
+    let start_len = wq.len()
+    wq.resize(start_len + 160, 0u8)
+    pad_writer_32(mut wq)
+    let raw_q = wq.into_vec()
+    let cfg_q = ModelConfig.from_gguf(raw_q.view_of(), 0) catch {
+        _ => { assert false; return }
+    }
+    let bad_q = try ModelWeights.from_gguf(raw_q.view_of(), mut cfg_q)
+    assert bad_q == .Err(.UnsupportedQuant { ggml_type: 3 })
+}
+
+test "config validates head divisibility and even rope_dim" {
+    // n_heads = 4, n_kv_heads = 3 -> InvalidConfig
+    let w1 = std.bytes.Writer.new()
+    w1.push_u32_le(gguf.MAGIC_LE)
+    w1.push_u32_le(3)
+    w1.push_u64_le(0)
+    w1.push_u64_le(7)
+    push_kv_str(mut w1, "general.architecture", "llama")
+    push_kv_u32(mut w1, "llama.block_count", 1)
+    push_kv_u32(mut w1, "llama.embedding_length", 16)
+    push_kv_u32(mut w1, "llama.attention.head_count", 4)
+    push_kv_u32(mut w1, "llama.attention.head_count_kv", 3)
+    push_kv_u32(mut w1, "llama.feed_forward_length", 32)
+    push_kv_u32(mut w1, "llama.vocab_size", 8)
+    pad_writer_32(mut w1)
+    let bad_gqa = try ModelConfig.from_gguf(w1.into_vec().view_of(), 0)
+    assert bad_gqa is .Err(.InvalidConfig { .. })
+
+    // odd rope_dim = 3 -> InvalidConfig
+    let w2 = std.bytes.Writer.new()
+    w2.push_u32_le(gguf.MAGIC_LE)
+    w2.push_u32_le(3)
+    w2.push_u64_le(0)
+    w2.push_u64_le(7)
+    push_kv_str(mut w2, "general.architecture", "llama")
+    push_kv_u32(mut w2, "llama.block_count", 1)
+    push_kv_u32(mut w2, "llama.embedding_length", 16)
+    push_kv_u32(mut w2, "llama.attention.head_count", 4)
+    push_kv_u32(mut w2, "llama.rope.dimension_count", 3)
+    push_kv_u32(mut w2, "llama.feed_forward_length", 32)
+    push_kv_u32(mut w2, "llama.vocab_size", 8)
+    pad_writer_32(mut w2)
+    let bad_rope = try ModelConfig.from_gguf(w2.into_vec().view_of(), 0)
+    assert bad_rope is .Err(.InvalidConfig { .. })
+}

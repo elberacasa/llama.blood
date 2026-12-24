@@ -1,0 +1,266 @@
+/// Shared domain types, quantization descriptors, tensor spans, and error taxonomy.
+namespace llama.core
+
+/// Typed errors across GGUF loading, tokenization, inference, and constrained decoding.
+@derive(Eq, Show)
+pub enum Error {
+    /// GGUF header, metadata, or tensor table failed validation.
+    InvalidGguf { status: gguf.Status },
+    /// Model architecture is not in the supported Llama/Qwen2/SmolLM2/Mistral family.
+    UnsupportedArch { arch: str },
+    /// Required GGUF metadata key was absent or had an unexpected type.
+    MissingKey { key: str },
+    /// Required model weight tensor was absent from the GGUF tensor table.
+    MissingTensor { name: str },
+    /// Tensor uses a `ggml_type` quantization format not yet implemented.
+    UnsupportedQuant { ggml_type: u32 },
+    /// Tensor dimensions or byte length do not match `ModelConfig`.
+    ShapeMismatch { tensor: str },
+    /// Token position reached `max_seq_len`.
+    ContextFull { max_seq_len: u64 },
+    /// Token ID is out of range for `vocab_size`.
+    InvalidToken { id: u32 },
+    /// Constrained grammar compilation or matcher transition failed.
+    GrammarError { code: i32 },
+    /// Invalid runtime argument or numerical configuration.
+    InvalidConfig { detail: str },
+}
+
+/// Supported transformer architectures (unified under one clean decoder forward pass).
+@derive(Copy, Eq, Show)
+pub enum Arch {
+    /// Llama 2, Llama 3 / 3.2, SmolLM2, Mistral (interleaved RoPE, no QKV bias).
+    Llama,
+    /// Qwen2 / Qwen2.5 (split-half NeoX RoPE, optional QKV bias).
+    Qwen2,
+}
+
+/// Rotary position embedding pairing layout.
+@derive(Copy, Eq, Show)
+pub enum RopeStyle {
+    /// Consecutive pairs `(2*i, 2*i + 1)` used by GGUF Llama/Mistral/SmolLM2 weights.
+    Norm,
+    /// Split-half pairs `(i, i + rope_dim / 2)` used by Qwen2/Qwen2.5 weights.
+    NeoX,
+}
+
+/// Supported on-disk GGML tensor quantization formats.
+@derive(Copy, Eq, Show)
+pub enum QuantType {
+    /// `ggml_type = 0`: IEEE-754 32-bit float (1 elem / 4 B).
+    F32,
+    /// `ggml_type = 1`: IEEE-754 16-bit float (1 elem / 2 B).
+    F16,
+    /// `ggml_type = 30`: bfloat16 (1 elem / 2 B).
+    BF16,
+    /// `ggml_type = 2`: 4-bit symmetric quantization (32 elems / 18 B).
+    Q4_0,
+    /// `ggml_type = 6`: 5-bit symmetric quantization (32 elems / 22 B).
+    Q5_0,
+    /// `ggml_type = 8`: 8-bit symmetric quantization (32 elems / 34 B).
+    Q8_0,
+    /// `ggml_type = 12`: 4-bit K-quant super-block (256 elems / 144 B).
+    Q4_K,
+    /// `ggml_type = 13`: 5-bit K-quant super-block (256 elems / 176 B).
+    Q5_K,
+    /// `ggml_type = 14`: 6-bit K-quant super-block (256 elems / 210 B).
+    Q6_K,
+}
+
+/// Maps a raw `ggml_type` numeric tag to [[QuantType]].
+pub fn QuantType.from_ggml(tag: u32) -> Option<QuantType> {
+    match tag {
+        0 => .Some(.F32),
+        1 => .Some(.F16),
+        2 => .Some(.Q4_0),
+        6 => .Some(.Q5_0),
+        8 => .Some(.Q8_0),
+        12 => .Some(.Q4_K),
+        13 => .Some(.Q5_K),
+        14 => .Some(.Q6_K),
+        30 => .Some(.BF16),
+        _ => .None,
+    }
+}
+
+/// Returns the raw `ggml_type` numeric tag for `q`.
+pub fn QuantType.to_ggml(q: QuantType) -> u32 {
+    match q {
+        .F32 => 0,
+        .F16 => 1,
+        .Q4_0 => 2,
+        .Q5_0 => 6,
+        .Q8_0 => 8,
+        .Q4_K => 12,
+        .Q5_K => 13,
+        .Q6_K => 14,
+        .BF16 => 30,
+    }
+}
+
+/// Number of elements per quantization block.
+@inline
+pub fn QuantType.block_elems(q: QuantType) -> u64 {
+    match q {
+        .F32 | .F16 | .BF16 => 1,
+        .Q4_0 | .Q5_0 | .Q8_0 => 32,
+        .Q4_K | .Q5_K | .Q6_K => 256,
+    }
+}
+
+/// On-disk byte width of one quantization block.
+@inline
+pub fn QuantType.block_bytes(q: QuantType) -> u64 {
+    match q {
+        .F32 => 4,
+        .F16 | .BF16 => 2,
+        .Q4_0 => 18,
+        .Q5_0 => 22,
+        .Q8_0 => 34,
+        .Q4_K => 144,
+        .Q5_K => 176,
+        .Q6_K => 210,
+    }
+}
+
+/// Byte width of one contiguous row of `cols` elements (`cols` must divide evenly by `block_elems`).
+@inline
+pub fn QuantType.row_bytes(q: QuantType, cols: u64) -> u64 {
+    (cols / q.block_elems()) * q.block_bytes()
+}
+
+/// Zero-copy descriptor locating one weight tensor inside a GGUF byte slice (`mmap` or WASM buffer).
+///
+/// Follows GGML layout: `cols == dims[0]` (contiguous inner dimension), `rows == dims[1]`.
+@derive(Copy, Eq, Show)
+pub struct TensorSpan {
+    pub offset: u64,
+    pub byte_len: u64,
+    pub quant: QuantType,
+    pub cols: u64,
+    pub rows: u64,
+}
+
+/// Borrows the raw payload bytes of `t` from `data`.
+@inline
+pub fn TensorSpan.bytes(t: TensorSpan, data: [u8]) -> [u8] {
+    data[t.offset..t.offset + t.byte_len]
+}
+
+/// Model hyperparameters decoded from GGUF metadata.
+@derive(Eq, Show)
+pub struct ModelConfig {
+    pub arch: Arch,
+    pub rope_style: RopeStyle,
+    pub name: str,
+    pub n_vocab: u64,
+    pub n_embd: u64,
+    pub n_layers: u64,
+    pub n_heads: u64,
+    pub n_kv_heads: u64,
+    pub head_dim: u64,
+    pub q_dim: u64,
+    pub kv_dim: u64,
+    pub n_ff: u64,
+    pub max_seq_len: u64,
+    pub rope_dim: u64,
+    pub rope_freq_base: f32,
+    pub rms_norm_eps: f32,
+    pub tied_embeddings: bool,
+}
+
+/// Per-layer zero-copy tensor references (borrowed by view; omitted `Copy` to avoid 504B copies).
+@derive(Eq, Show)
+pub struct LayerWeights {
+    pub attn_norm: TensorSpan,
+    pub wq: TensorSpan,
+    pub wk: TensorSpan,
+    pub wv: TensorSpan,
+    pub wo: TensorSpan,
+    pub bq: Option<TensorSpan>,
+    pub bk: Option<TensorSpan>,
+    pub bv: Option<TensorSpan>,
+    pub ffn_norm: TensorSpan,
+    pub w_gate: TensorSpan,
+    pub w_up: TensorSpan,
+    pub w_down: TensorSpan,
+}
+
+/// Complete zero-copy weight map over a GGUF buffer.
+@derive(Eq, Show)
+pub struct ModelWeights {
+    pub token_embd: TensorSpan,
+    pub output_norm: TensorSpan,
+    pub output: TensorSpan,
+    pub rope_freqs: Option<TensorSpan>,
+    pub layers: Vec<LayerWeights>,
+}
+
+/// Pre-quantized `Q8_0` activation buffer reused across projections without heap allocation.
+///
+/// Storing `qs` (signed `i8`), per-block `scales` (`f32`), and per-block `bsums` (`i32` sum of
+/// each 32-element block's `qs`) lets `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` matvecs all share one
+/// quantized activation pass and execute via hardware `std.simd.i8x16.sdot`.
+pub struct Q8ActBuf {
+    pub qs: Vec<i8>,
+    pub scales: Vec<f32>,
+    pub bsums: Vec<i32>,
+    pub len: u64,
+}
+
+/// Pre-allocated activation scratchpad owned by an inference session.
+///
+/// Allocated once at model init; `forward_token` mutates these buffers in place so token
+/// generation performs **zero heap allocations** (verified by `@budget(max_heap_allocs: 0)`).
+pub struct ScratchState {
+    pub x: Vec<f32>,
+    pub xb: Vec<f32>,
+    pub xb2: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub att: Vec<f32>,
+    pub hb: Vec<f32>,
+    pub hb2: Vec<f32>,
+    pub logits: Vec<f32>,
+    pub q8_act: Q8ActBuf,
+    pub rope_cos: Vec<f32>,
+    pub rope_sin: Vec<f32>,
+}
+
+/// Pre-allocated F16 key/value cache (`[n_layers, max_seq_len, kv_dim]`).
+///
+/// Storing keys and values in native IEEE-754 `f16` halves memory bandwidth and footprint
+/// (critical for both multi-core CPU throughput and browser WebAssembly memory limits).
+pub struct KvCache {
+    pub n_layers: u64,
+    pub max_seq_len: u64,
+    pub kv_dim: u64,
+    pub keys: Vec<f16>,
+    pub values: Vec<f16>,
+}
+
+/// Sampling parameters (deterministic when `seed` is fixed).
+@derive(Copy, Eq, Show)
+pub struct SamplerConfig {
+    pub temperature: f32 = 0.7,
+    pub top_k: u64 = 40,
+    pub top_p: f32 = 0.9,
+    pub min_p: f32 = 0.05,
+    pub repeat_penalty: f32 = 1.1,
+    pub repeat_window: u64 = 64,
+    pub seed: u64 = 42,
+}
+
+/// Greedy decoding preset (`temperature = 0.0`, no repetition penalty).
+pub fn SamplerConfig.greedy() -> SamplerConfig {
+    SamplerConfig {
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        repeat_window: 0,
+        seed: 0,
+    }
+}

@@ -1,0 +1,128 @@
+/// Zero-copy GGUF weight resolution into [[ModelWeights]] and [[TensorSpan]] descriptors.
+namespace llama.core
+
+/// Resolves and validates one required tensor from the pre-indexed tensor map.
+priv fn resolve_tensor(
+    tensors: Map<str, gguf.TensorInfo>,
+    info: gguf.Info,
+    data: [u8],
+    name: str,
+    exp_cols: u64,
+    exp_rows: u64,
+) -> TensorSpan fails { Error } {
+    let .Some(ti) = tensors.get_view_str(name) else {
+        fail .MissingTensor { name: name.clone() }
+    }
+    let .Some(quant) = QuantType.from_ggml(ti.elem_type) else {
+        fail .UnsupportedQuant { ggml_type: ti.elem_type }
+    }
+    if ti.dims[0] != exp_cols || ti.dims[1] != exp_rows || ti.dims[2] != 1 || ti.dims[3] != 1 {
+        fail .ShapeMismatch { tensor: name.clone() }
+    }
+    let expected_bytes = quant.row_bytes(exp_cols) * exp_rows
+    if ti.byte_len != expected_bytes {
+        fail .ShapeMismatch { tensor: name.clone() }
+    }
+    let .Some(span) = gguf.tensor_data_span(info, ti) else {
+        fail .InvalidGguf { status: .TruncatedFile }
+    }
+    if span.offset > data.len() || span.len > data.len() - span.offset {
+        fail .InvalidGguf { status: .TruncatedFile }
+    }
+    TensorSpan {
+        offset: span.offset,
+        byte_len: span.len,
+        quant,
+        cols: exp_cols,
+        rows: exp_rows,
+    }
+}
+
+/// Resolves an optional tensor if present in `tensors`, still validating its quant, shape, and bounds.
+priv fn resolve_optional_tensor(
+    tensors: Map<str, gguf.TensorInfo>,
+    info: gguf.Info,
+    data: [u8],
+    name: str,
+    exp_cols: u64,
+    exp_rows: u64,
+) -> Option<TensorSpan> fails { Error } {
+    if !tensors.contains_str(name) {
+        return .None
+    }
+    .Some(resolve_tensor(tensors, info, data, name, exp_cols, exp_rows)?)
+}
+
+/// Indexes all tensors in `data` in a single pass and resolves zero-copy [[ModelWeights]].
+///
+/// When `output.weight` is absent, sets `config.tied_embeddings = true` and aliases `output`
+/// to `token_embd`.
+pub fn ModelWeights.from_gguf(data: [u8], mut config: ModelConfig) -> ModelWeights fails { Error } {
+    let info = gguf.inspect(data, data.len())
+    if !info.is_ok() {
+        fail .InvalidGguf { status: info.status }
+    }
+
+    let tensors: Map<str, gguf.TensorInfo> = Map.new()
+    let it = gguf.TensorIter.new(info)
+    while it.next(data) is .Some(ti) {
+        if ti.name.to_str(data) is .Some(tname) {
+            tensors.insert(move tname, move ti)
+        }
+    }
+
+    let token_embd = resolve_tensor(tensors, info, data, "token_embd.weight", config.n_embd, config.n_vocab)?
+    let output_norm = resolve_tensor(tensors, info, data, "output_norm.weight", config.n_embd, 1)?
+
+    let output = if tensors.contains_str("output.weight") {
+        config.tied_embeddings = false
+        resolve_tensor(tensors, info, data, "output.weight", config.n_embd, config.n_vocab)?
+    } else {
+        config.tied_embeddings = true
+        token_embd
+    }
+
+    let rope_freqs = resolve_optional_tensor(tensors, info, data, "rope_freqs.weight", config.rope_dim / 2, 1)?
+    if rope_freqs is .Some(rf) && rf.quant != .F32 {
+        fail .UnsupportedQuant { ggml_type: rf.quant.to_ggml() }
+    }
+
+    let layers: Vec<LayerWeights> = Vec.with_capacity(config.n_layers)
+    for l in 0..config.n_layers {
+        let attn_norm = resolve_tensor(tensors, info, data, "blk.${l}.attn_norm.weight", config.n_embd, 1)?
+        let wq = resolve_tensor(tensors, info, data, "blk.${l}.attn_q.weight", config.n_embd, config.q_dim)?
+        let wk = resolve_tensor(tensors, info, data, "blk.${l}.attn_k.weight", config.n_embd, config.kv_dim)?
+        let wv = resolve_tensor(tensors, info, data, "blk.${l}.attn_v.weight", config.n_embd, config.kv_dim)?
+        let wo = resolve_tensor(tensors, info, data, "blk.${l}.attn_output.weight", config.q_dim, config.n_embd)?
+        let bq = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_q.bias", config.q_dim, 1)?
+        let bk = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_k.bias", config.kv_dim, 1)?
+        let bv = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_v.bias", config.kv_dim, 1)?
+        let ffn_norm = resolve_tensor(tensors, info, data, "blk.${l}.ffn_norm.weight", config.n_embd, 1)?
+        let w_gate = resolve_tensor(tensors, info, data, "blk.${l}.ffn_gate.weight", config.n_embd, config.n_ff)?
+        let w_up = resolve_tensor(tensors, info, data, "blk.${l}.ffn_up.weight", config.n_embd, config.n_ff)?
+        let w_down = resolve_tensor(tensors, info, data, "blk.${l}.ffn_down.weight", config.n_ff, config.n_embd)?
+
+        layers.push(LayerWeights {
+            attn_norm,
+            wq,
+            wk,
+            wv,
+            wo,
+            bq,
+            bk,
+            bv,
+            ffn_norm,
+            w_gate,
+            w_up,
+            w_down,
+        })
+    }
+
+    ModelWeights {
+        token_embd,
+        output_norm,
+        output,
+        rope_freqs,
+        layers: move layers,
+    }
+}

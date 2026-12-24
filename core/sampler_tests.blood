@@ -1,0 +1,631 @@
+/// Tests for SplitMix64 RNG, zero-allocation token sampling, and pure-Blood constrained decoding.
+namespace llama.core
+
+/// Builds an ASCII + `<eos>` + multi-byte test vocabulary:
+/// - token 0: `<eos>` (stop token)
+/// - tokens 1..=128: single ASCII bytes `0..=127`
+/// - token 129: `"\"name\":"` (multi-byte valid key+colon token)
+/// - token 130: `"\"bad\":"` (multi-byte disallowed key token)
+/// - token 131: `"true"` (multi-byte boolean token)
+/// - token 132: `"\"Alice\""` (multi-byte string token)
+/// - token 133: `"<|pad|>"` (special non-stop token)
+priv fn make_test_vocab() -> (Vec<u32>, Vec<u8>, Vec<u32>, Vec<u32>, u32) {
+    let offsets: Vec<u32> = [0]
+    let data: Vec<u8> = []
+    for b in b"<eos>" {
+        data.push(b)
+    }
+    offsets.push(data.len().to_u32())
+    for b in 0u32..128u32 {
+        data.push(b.to_u8())
+        offsets.push(data.len().to_u32())
+    }
+    for b in b"\"name\":" {
+        data.push(b)
+    }
+    offsets.push(data.len().to_u32())
+    for b in b"\"bad\":" {
+        data.push(b)
+    }
+    offsets.push(data.len().to_u32())
+    for b in b"true" {
+        data.push(b)
+    }
+    offsets.push(data.len().to_u32())
+    for b in b"\"Alice\"" {
+        data.push(b)
+    }
+    offsets.push(data.len().to_u32())
+    for b in b"<|pad|>" {
+        data.push(b)
+    }
+    offsets.push(data.len().to_u32())
+
+    let stops: Vec<u32> = [0]
+    let specials: Vec<u32> = [133]
+    (move offsets, move data, move stops, move specials, 134)
+}
+
+/// Maps an ASCII byte to its token ID in [[make_test_vocab]].
+priv fn ascii_tok(ch: u8) -> u32 {
+    ch.to_u32() + 1
+}
+
+/// Zero-heap-allocation budget wrapper exercising both `Sampler.sample` and `Sampler.record_token`.
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_decode_steps(mut s: Sampler, mut logits: [f32]) -> u32 {
+    let last: u32 = 0
+    for step in 0u64..16u64 {
+        for i in 0..logits.len() {
+            let base: f32 = ((i + step) % 11).to_f32() * 0.35 - 1.5
+            logits[i] = if i % 7 == 0 { std.f32.NEG_INFINITY } else { base }
+        }
+        let tok: u32 = s.sample(mut logits)
+        s.record_token(tok)
+        last = tok
+    }
+    last
+}
+
+/// Zero-heap-allocation budget wrapper for greedy decoding with repetition penalty.
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_greedy_step(mut s: Sampler, mut logits: [f32]) -> u32 {
+    let tok: u32 = s.sample(mut logits)
+    s.record_token(tok)
+    tok
+}
+
+/// Zero-heap-allocation budget wrapper proving `GrammarEngine.mask_logits` and `accept_token`
+/// perform zero heap allocations during constrained decoding.
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_constrained_step(
+    mut g: GrammarEngine,
+    mut logits: [f32],
+    tok: u32,
+) -> bool fails { Error } {
+    for i in 0..logits.len() {
+        logits[i] = 1.0
+    }
+    g.mask_logits(mut logits)?
+    if logits[tok.to_u64()] == std.f32.NEG_INFINITY {
+        fail .GrammarError { code: -7 }
+    }
+    g.accept_token(tok)?
+}
+
+test "rng seed 0 produces rich varied output and next_f32 stays in [0, 1)" {
+    let r0: Rng = Rng.new(0)
+    let a: u64 = r0.next_u64()
+    let b: u64 = r0.next_u64()
+    let c: u64 = r0.next_u64()
+    assert a != 0 && b != 0 && a != b && b != c
+
+    let r1: Rng = Rng.new(0)
+    assert r1.next_u64() == a
+    assert r1.next_u64() == b
+
+    let r2: Rng = Rng.new(1)
+    assert r2.next_u64() != a
+
+    for _ in 0..256 {
+        let u: f32 = r0.next_f32()
+        assert u >= 0.0 && u < 1.0 && u.is_finite()
+    }
+}
+
+test "greedy argmax ignores -inf and NaN and falls back to 0" {
+    let s: Sampler = Sampler.new(6, SamplerConfig.greedy())
+
+    let l1: [f32; 6] = [
+        std.f32.NEG_INFINITY,
+        -5.0,
+        std.f32.NAN,
+        -1.25,
+        std.f32.NEG_INFINITY,
+        -2.0,
+    ]
+    assert s.sample(mut l1) == 3
+
+    let l2: [f32; 4] = [
+        std.f32.NEG_INFINITY,
+        std.f32.NAN,
+        std.f32.NEG_INFINITY,
+        std.f32.NEG_INFINITY,
+    ]
+    assert s.sample(mut l2) == 0
+
+    let cfg_k1 = SamplerConfig {
+        temperature: 1.5,
+        top_k: 1,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        repeat_window: 0,
+        seed: 7,
+    }
+    let sk1: Sampler = Sampler.new(5, cfg_k1)
+    let l3: [f32; 5] = [0.2, 4.5, std.f32.NEG_INFINITY, 4.5, 1.0]
+    assert sk1.sample(mut l3) == 1
+}
+
+test "sampler deterministic reproducibility and seed variation" {
+    let cfg = SamplerConfig {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        repeat_window: 16,
+        seed: 12345,
+    }
+    let s1: Sampler = Sampler.new(8, cfg)
+    let s2: Sampler = Sampler.new(8, cfg)
+    let seq1: Vec<u32> = []
+    let seq2: Vec<u32> = []
+
+    for _ in 0..24 {
+        let a: [f32; 8] = [1.0, 1.1, 0.9, 1.2, 0.8, 1.05, 0.95, 1.15]
+        let b: [f32; 8] = [1.0, 1.1, 0.9, 1.2, 0.8, 1.05, 0.95, 1.15]
+        seq1.push(s1.sample(mut a))
+        seq2.push(s2.sample(mut b))
+    }
+    assert seq1 == seq2
+
+    s1.reset(12345)
+    let seq_reset: Vec<u32> = []
+    for _ in 0..24 {
+        let a: [f32; 8] = [1.0, 1.1, 0.9, 1.2, 0.8, 1.05, 0.95, 1.15]
+        seq_reset.push(s1.sample(mut a))
+    }
+    assert seq_reset == seq1
+
+    s2.reset(99999)
+    let diff_count: u64 = 0
+    for i in 0..24 {
+        let b: [f32; 8] = [1.0, 1.1, 0.9, 1.2, 0.8, 1.05, 0.95, 1.15]
+        if s2.sample(mut b) != seq1[i] {
+            diff_count += 1
+        }
+    }
+    assert diff_count > 0
+}
+
+test "top_k restricts draws to highest k tokens" {
+    let cfg = SamplerConfig {
+        temperature: 1.0,
+        top_k: 2,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        repeat_window: 0,
+        seed: 77,
+    }
+    let s: Sampler = Sampler.new(6, cfg)
+    let saw_2: bool = false
+    let saw_5: bool = false
+    for _ in 0..128 {
+        let logits: [f32; 6] = [2.5, 2.4, 2.8, 2.3, 2.2, 3.0]
+        let tok: u32 = s.sample(mut logits)
+        assert tok == 2 || tok == 5
+        if tok == 2 { saw_2 = true }
+        if tok == 5 { saw_5 = true }
+    }
+    assert saw_2 && saw_5
+}
+
+test "top_p keeps smallest nucleus prefix reaching threshold" {
+    let cfg = SamplerConfig {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 0.85,
+        min_p: 0.0,
+        repeat_penalty: 1.0,
+        repeat_window: 0,
+        seed: 101,
+    }
+    let s: Sampler = Sampler.new(4, cfg)
+    let saw_0: bool = false
+    let saw_1: bool = false
+    for _ in 0..128 {
+        let logits: [f32; 4] = [2.0, 1.3, -1.0, -1.0]
+        let tok: u32 = s.sample(mut logits)
+        assert tok == 0 || tok == 1
+        if tok == 0 { saw_0 = true }
+        if tok == 1 { saw_1 = true }
+    }
+    assert saw_0 && saw_1
+}
+
+test "min_p filters low-probability tail before sampling" {
+    let cfg = SamplerConfig {
+        temperature: 1.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.25,
+        repeat_penalty: 1.0,
+        repeat_window: 0,
+        seed: 55,
+    }
+    let s: Sampler = Sampler.new(4, cfg)
+    let saw_0: bool = false
+    let saw_1: bool = false
+    for _ in 0..128 {
+        let logits: [f32; 4] = [4.0, 3.5, 2.0, 1.5]
+        let tok: u32 = s.sample(mut logits)
+        assert tok == 0 || tok == 1
+        if tok == 0 { saw_0 = true }
+        if tok == 1 { saw_1 = true }
+    }
+    assert saw_0 && saw_1
+}
+
+test "repeat_penalty scales positive and negative logits once per unique recent token and wraps window" {
+    let cfg = SamplerConfig {
+        temperature: 0.0,
+        top_k: 1,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 2.0,
+        repeat_window: 2,
+        seed: 0,
+    }
+    let s: Sampler = Sampler.new(4, cfg)
+
+    s.record_token(0)
+    s.record_token(0)
+    let l1: [f32; 4] = [4.0, 1.5, -1.0, -2.0]
+    let pick1: u32 = s.sample(mut l1)
+    assert pick1 == 0
+    assert l1[0] == 2.0
+
+    s.reset(0)
+    s.record_token(2)
+    let l2: [f32; 4] = [-5.0, -5.0, -1.0, -1.5]
+    let pick2: u32 = s.sample(mut l2)
+    assert pick2 == 3
+    assert l2[2] == -2.0
+
+    s.record_token(1)
+    s.record_token(3)
+    let l3: [f32; 4] = [-5.0, -5.0, -1.0, -1.5]
+    let pick3: u32 = s.sample(mut l3)
+    assert pick3 == 2
+    assert l3[2] == -1.0
+    assert l3[3] == -3.0
+}
+
+test "sampler decode hot path allocates zero heap memory" {
+    let cfg = SamplerConfig {
+        temperature: 0.8,
+        top_k: 8,
+        top_p: 0.9,
+        min_p: 0.05,
+        repeat_penalty: 1.15,
+        repeat_window: 8,
+        seed: 42,
+    }
+    let s: Sampler = Sampler.new(64, cfg)
+    let logits: Vec<f32> = Vec.filled<f32>(64, 0.0)
+    let last: u32 = run_zero_alloc_decode_steps(mut s, mut logits.items.slice_mut(0, 64))
+    assert last < 64
+
+    let sg: Sampler = Sampler.new(8, SamplerConfig.greedy())
+    let g_logits: [f32; 8] = [-1.0, 2.5, 0.3, std.f32.NEG_INFINITY, 1.0, 0.0, -2.0, 0.1]
+    let g_tok: u32 = run_zero_alloc_greedy_step(mut sg, mut g_logits)
+    assert g_tok == 1
+}
+
+test "grammar engine enforces multi-field JSON schema with zero-alloc mask_logits" {
+    let (offsets, data, stops, specials, vocab_size) = make_test_vocab()
+    let schema: str = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"},\"ok\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"age\",\"ok\"]}"
+    let g: GrammarEngine = GrammarEngine.compile(
+        offsets.view_of(),
+        data.view_of(),
+        stops.view_of(),
+        specials.view_of(),
+        vocab_size,
+        .JsonSchema,
+        schema,
+    )?
+    defer g.close()
+
+    assert g.vocab_size == vocab_size.to_u64()
+    assert !g.is_terminated()
+
+    let logits: Vec<f32> = Vec.filled<f32>(vocab_size.to_u64(), 1.0)
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    // Initially only '{' and JSON whitespace are allowed; letters, digits, <eos>, special pad are masked.
+    assert logits[ascii_tok('{').to_u64()] == 1.0
+    assert logits[ascii_tok(' ').to_u64()] == 1.0
+    assert logits[0] == std.f32.NEG_INFINITY
+    assert logits[ascii_tok('a').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[ascii_tok('0').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[133] == std.f32.NEG_INFINITY
+
+    // Step '{' under @budget(max_heap_allocs: 0).
+    assert !run_zero_alloc_constrained_step(
+        mut g,
+        mut logits.items.slice_mut(0, vocab_size.to_u64()),
+        ascii_tok('{'),
+    )?
+
+    // After '{': multi-byte "\"name\":" (129) is allowed, "\"bad\":" (130) is masked, '}' is masked (missing required fields).
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[129] == 1.0
+    assert logits[130] == std.f32.NEG_INFINITY
+    assert logits[ascii_tok('}').to_u64()] == std.f32.NEG_INFINITY
+
+    // Accept multi-byte "\"name\":" (129) then multi-byte "\"Alice\"" (132) under zero-alloc budget.
+    assert !run_zero_alloc_constrained_step(mut g, mut logits.items.slice_mut(0, vocab_size.to_u64()), 129)?
+    assert !run_zero_alloc_constrained_step(mut g, mut logits.items.slice_mut(0, vocab_size.to_u64()), 132)?
+
+    // Still missing "age" and "ok", so '}' is masked while ',' is allowed.
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[ascii_tok(',').to_u64()] == 1.0
+    assert logits[ascii_tok('}').to_u64()] == std.f32.NEG_INFINITY
+
+    // Finish ",\"age\":30,\"ok\":" byte by byte, then multi-byte "true" (131), then '}' and <eos>.
+    let middle: [u8] = ", \"age\": 30, \"ok\": "
+    for i in 0..middle.len() {
+        assert !run_zero_alloc_constrained_step(
+            mut g,
+            mut logits.items.slice_mut(0, vocab_size.to_u64()),
+            ascii_tok(middle[i]),
+        )?
+    }
+    assert !run_zero_alloc_constrained_step(mut g, mut logits.items.slice_mut(0, vocab_size.to_u64()), 131)?
+
+    // All required/declared fields are now seen: '}' is allowed, ',' is disallowed (no remaining props).
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[ascii_tok('}').to_u64()] == 1.0
+    assert logits[ascii_tok(',').to_u64()] == std.f32.NEG_INFINITY
+
+    assert !run_zero_alloc_constrained_step(
+        mut g,
+        mut logits.items.slice_mut(0, vocab_size.to_u64()),
+        ascii_tok('}'),
+    )?
+
+    // Now <eos> (token 0) is allowed and terminates the grammar engine.
+    assert run_zero_alloc_constrained_step(mut g, mut logits.items.slice_mut(0, vocab_size.to_u64()), 0)?
+    assert g.is_terminated()
+
+    // Reset allows generating in a different key order (with escaped string & negative integer).
+    g.reset()
+    assert !g.is_terminated()
+    let alt_json: [u8] = "{\"ok\":false,\"age\":-7,\"name\":\"hi\\n\\u0041\"}"
+    for i in 0..alt_json.len() {
+        assert !g.accept_token(ascii_tok(alt_json[i]))?
+    }
+    assert g.accept_token(0)?
+    assert g.is_terminated()
+}
+
+test "grammar engine enforces nested objects, bounded arrays, and enums" {
+    let (offsets, data, stops, specials, vocab_size) = make_test_vocab()
+    let schema: str = "{\"type\":\"object\",\"properties\":{\"role\":{\"enum\":[\"user\",\"bot\"]},\"scores\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":1,\"maxItems\":2},\"meta\":{\"type\":\"object\",\"properties\":{\"tag\":{\"type\":\"null\"}},\"additionalProperties\":true}},\"required\":[\"role\",\"scores\"]}"
+    let g: GrammarEngine = GrammarEngine.compile(
+        offsets.view_of(),
+        data.view_of(),
+        stops.view_of(),
+        specials.view_of(),
+        vocab_size,
+        .JsonSchema,
+        schema,
+    )?
+    defer g.close()
+
+    let logits: Vec<f32> = Vec.filled<f32>(vocab_size.to_u64(), 1.0)
+    // Walk up to the enum value: {"role":"
+    let prefix: [u8] = "{\"role\":\""
+    for i in 0..prefix.len() {
+        assert !g.accept_token(ascii_tok(prefix[i]))?
+    }
+    // Only 'u' (user) and 'b' (bot) are allowed next!
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[ascii_tok('u').to_u64()] == 1.0
+    assert logits[ascii_tok('b').to_u64()] == 1.0
+    assert logits[ascii_tok('a').to_u64()] == std.f32.NEG_INFINITY
+
+    let body: [u8] = "bot\",\"scores\":["
+    for i in 0..body.len() {
+        assert !g.accept_token(ascii_tok(body[i]))?
+    }
+    // minItems == 1, so ']' is disallowed right after '['.
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[ascii_tok(']').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[ascii_tok('1').to_u64()] == 1.0
+
+    // Add 2 numbers (reaching maxItems == 2): "1.5,-2e3"
+    let nums: [u8] = "1.5,-2e3"
+    for i in 0..nums.len() {
+        assert !g.accept_token(ascii_tok(nums[i]))?
+    }
+    // maxItems == 2 reached, so ',' is disallowed while ']' is allowed.
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[ascii_tok(',').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[ascii_tok(']').to_u64()] == 1.0
+
+    // Close array, add nested meta object with both known null key and extra key, then close root.
+    let tail: [u8] = "],\"meta\":{\"tag\":null,\"extra\":[true,0]}}"
+    for i in 0..tail.len() {
+        assert !g.accept_token(ascii_tok(tail[i]))?
+    }
+    assert g.accept_token(0)?
+    assert g.is_terminated()
+}
+
+test "grammar engine enforces regex constraints and rejects invalid specs" {
+    let (offsets, data, stops, specials, vocab_size) = make_test_vocab()
+    let g: GrammarEngine = GrammarEngine.compile(
+        offsets.view_of(),
+        data.view_of(),
+        stops.view_of(),
+        specials.view_of(),
+        vocab_size,
+        .Regex,
+        "[A-Z][a-z]+ [0-9]+",
+    )?
+    defer g.close()
+
+    let logits: Vec<f32> = Vec.filled<f32>(vocab_size.to_u64(), 1.0)
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    // Start requires [A-Z]; lowercase, digits, space, and <eos> are all masked.
+    assert logits[ascii_tok('A').to_u64()] == 1.0
+    assert logits[ascii_tok('Z').to_u64()] == 1.0
+    assert logits[ascii_tok('a').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[ascii_tok('0').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[0] == std.f32.NEG_INFINITY
+
+    let valid: [u8] = "Hello 42"
+    for i in 0..valid.len() {
+        assert !run_zero_alloc_constrained_step(
+            mut g,
+            mut logits.items.slice_mut(0, vocab_size.to_u64()),
+            ascii_tok(valid[i]),
+        )?
+    }
+    // After "Hello 42", both more digits AND <eos> are allowed, while letters are disallowed.
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    g.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[0] == 1.0
+    assert logits[ascii_tok('9').to_u64()] == 1.0
+    assert logits[ascii_tok('a').to_u64()] == std.f32.NEG_INFINITY
+
+    assert g.accept_token(0)?
+    assert g.is_terminated()
+
+    // Alternation, grouping, optional, escapes (\d, \w, \s), and negated class [^0-9].
+    let g2: GrammarEngine = GrammarEngine.compile(
+        offsets.view_of(),
+        data.view_of(),
+        stops.view_of(),
+        specials.view_of(),
+        vocab_size,
+        .Regex,
+        "(cat|dog)\\s+[^0-9]\\d?",
+    )?
+    defer g2.close()
+    let s2: [u8] = "dog x7"
+    for i in 0..s2.len() {
+        assert !g2.accept_token(ascii_tok(s2[i]))?
+    }
+    assert g2.accept_token(0)?
+    assert g2.is_terminated()
+
+    // Invalid JSON Schema fails cleanly with Error.GrammarError.
+    let bad_json: bool = try {
+        let _: GrammarEngine = GrammarEngine.compile(
+            offsets.view_of(),
+            data.view_of(),
+            stops.view_of(),
+            specials.view_of(),
+            vocab_size,
+            .JsonSchema,
+            "{not valid json",
+        )?
+        false
+    } catch {
+        Error.GrammarError { .. } => true,
+        _ => ?,
+    }
+    assert bad_json
+
+    // Invalid Regex (unclosed group) fails cleanly with Error.GrammarError.
+    let bad_rx: bool = try {
+        let _: GrammarEngine = GrammarEngine.compile(
+            offsets.view_of(),
+            data.view_of(),
+            stops.view_of(),
+            specials.view_of(),
+            vocab_size,
+            .Regex,
+            "(abc",
+        )?
+        false
+    } catch {
+        Error.GrammarError { .. } => true,
+        _ => ?,
+    }
+    assert bad_rx
+}
+
+test "grammar engine handles string escapes, number rules, prefix enums, and rejection recovery" {
+    let (offsets, data, stops, specials, vocab_size) = make_test_vocab()
+    let logits: Vec<f32> = Vec.filled<f32>(vocab_size.to_u64(), 1.0)
+
+    // 1. JSON string rejects raw control char '\n' and accepts '\"' / '\u0041'.
+    let gs: GrammarEngine = GrammarEngine.compile(
+        offsets.view_of(),
+        data.view_of(),
+        stops.view_of(),
+        specials.view_of(),
+        vocab_size,
+        .JsonSchema,
+        "{\"type\":\"string\"}",
+    )?
+    defer gs.close()
+    assert !gs.accept_token(ascii_tok('"'))?
+    gs.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[ascii_tok('\n').to_u64()] == std.f32.NEG_INFINITY
+    assert logits[ascii_tok('\\').to_u64()] == 1.0
+    // Rejecting a disallowed token fails GrammarError without corrupting state.
+    let rej: bool = try {
+        let _ = gs.accept_token(ascii_tok('\n'))?
+        false
+    } catch {
+        Error.GrammarError { .. } => true,
+        _ => ?,
+    }
+    assert rej
+    let str_rest: [u8] = "\\\"ok\\\"\\u0021\""
+    for i in 0..str_rest.len() {
+        assert !gs.accept_token(ascii_tok(str_rest[i]))?
+    }
+    assert gs.accept_token(0)?
+    assert gs.is_terminated()
+
+    // 2. Integer forbids leading zero followed by digit ("01") and allows "0" + <eos>.
+    let gi: GrammarEngine = GrammarEngine.compile(
+        offsets.view_of(),
+        data.view_of(),
+        stops.view_of(),
+        specials.view_of(),
+        vocab_size,
+        .JsonSchema,
+        "{\"type\":\"integer\"}",
+    )?
+    defer gi.close()
+    assert !gi.accept_token(ascii_tok('0'))?
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    gi.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[0] == 1.0
+    assert logits[ascii_tok('1').to_u64()] == std.f32.NEG_INFINITY
+    assert gi.accept_token(0)?
+
+    // 3. Prefix-overlapping enum [1, 10]: after '1', both '0' and <eos> are allowed, '5' is masked.
+    let ge: GrammarEngine = GrammarEngine.compile(
+        offsets.view_of(),
+        data.view_of(),
+        stops.view_of(),
+        specials.view_of(),
+        vocab_size,
+        .JsonSchema,
+        "{\"enum\":[1,10]}",
+    )?
+    defer ge.close()
+    assert !ge.accept_token(ascii_tok('1'))?
+    for i in 0..logits.len() { logits[i] = 1.0 }
+    ge.mask_logits(mut logits.items.slice_mut(0, vocab_size.to_u64()))?
+    assert logits[0] == 1.0
+    assert logits[ascii_tok('0').to_u64()] == 1.0
+    assert logits[ascii_tok('5').to_u64()] == std.f32.NEG_INFINITY
+    assert !ge.accept_token(ascii_tok('0'))?
+    assert ge.accept_token(0)?
+    assert ge.is_terminated()
+}

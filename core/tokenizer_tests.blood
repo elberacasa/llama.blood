@@ -1,0 +1,580 @@
+/// Unit tests for `core/tokenizer.blood`: GPT-2 byte codec, BPE & SPM encode/decode,
+/// streaming UTF-8 reconstruction, grammar vocab export, and GGUF loading.
+namespace llama.core
+
+// ============================================================================
+// Minimal GGUF Builder Helpers for Tests
+// ============================================================================
+
+priv fn gguf_push_str(mut w: std.bytes.Writer, s: str) {
+    w.push_u64_le(s.len())
+    w.push_bytes(s)
+}
+
+priv fn gguf_push_raw_str(mut w: std.bytes.Writer, raw: [u8]) {
+    w.push_u64_le(raw.len())
+    w.push_bytes(raw)
+}
+
+priv fn gguf_push_header(mut w: std.bytes.Writer, kvs: u64) {
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3)
+    w.push_u64_le(0)
+    w.push_u64_le(kvs)
+}
+
+priv fn gguf_push_kv_str(mut w: std.bytes.Writer, key: str, val: str) {
+    gguf_push_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    gguf_push_str(mut w, val)
+}
+
+priv fn gguf_push_kv_u32(mut w: std.bytes.Writer, key: str, val: u32) {
+    gguf_push_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.Uint32.to_u32())
+    w.push_u32_le(val)
+}
+
+priv fn gguf_push_kv_bool(mut w: std.bytes.Writer, key: str, val: bool) {
+    gguf_push_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.Bool.to_u32())
+    w.push_u8(if val { 1 } else { 0 })
+}
+
+priv fn gguf_push_kv_str_array(mut w: std.bytes.Writer, key: str, items: [str]) {
+    gguf_push_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    w.push_u64_le(items.len())
+    for i in 0..items.len() {
+        gguf_push_str(mut w, items[i])
+    }
+}
+
+priv fn gguf_push_kv_i32_array(mut w: std.bytes.Writer, key: str, items: [i32]) {
+    gguf_push_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Int32.to_u32())
+    w.push_u64_le(items.len())
+    for i in 0..items.len() {
+        w.push_u32_le(items[i].to_u32())
+    }
+}
+
+priv fn gguf_push_kv_f32_array(mut w: std.bytes.Writer, key: str, items: [f32]) {
+    gguf_push_str(mut w, key)
+    w.push_u32_le(gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.Float32.to_u32())
+    w.push_u64_le(items.len())
+    for i in 0..items.len() {
+        w.push_u32_le(std.f32.to_bits(items[i]))
+    }
+}
+
+/// Builds a rich BPE GGUF buffer with single-byte GPT-2 symbols, merges, contractions,
+/// digits, emoji byte tokens, and special tokens (including overlapping prefixes).
+priv fn build_bpe_gguf(pre_kind: str) -> Vec<u8> {
+    let vocab: Vec<str> = []
+    let types: Vec<i32> = []
+
+    // 0..255: complete GPT-2 byte-level alphabet (Normal = 1)
+    for b in 0..256 {
+        vocab.push(std.text.from_scalar(byte_to_gpt2_cp(b.to_u8())))
+        types.push(1)
+    }
+
+    // 256..: merged tokens (Normal = 1)
+    let extras: Vec<str> = [
+        "He",       // 256
+        "ll",       // 257
+        "Hell",     // 258
+        "Hello",    // 259
+        "us",       // 260
+        "er",       // 261
+        "user",     // 262
+        "'m",       // 263
+        "'re",      // 264
+        "'LL",      // 265
+        "12",       // 266
+        "123",      // 267
+        "45",       // 268
+        "ĠH",       // 269
+        "ĠHi",      // 270
+        "el",       // 271
+        "lo",       // 272
+    ]
+    for i in 0..extras.len() {
+        if extras.get_view(i) is .Some(s) {
+            vocab.push(s.to_owned())
+            types.push(1)
+        }
+    }
+
+    // Special tokens:
+    // 273: <|begin_of_text|> (Control = 3, BOS)
+    // 274: <|im|>            (UserDefined = 4, shorter prefix to verify greedy longest-first)
+    // 275: <|im_start|>      (Control = 3)
+    // 276: <|im_end|>        (Control = 3, EOS / EOT / Stop)
+    vocab.push("<|begin_of_text|>")
+    types.push(3)
+    vocab.push("<|im|>")
+    types.push(4)
+    vocab.push("<|im_start|>")
+    types.push(3)
+    vocab.push("<|im_end|>")
+    types.push(3)
+
+    let clean_merges: Vec<str> = [
+        "H e",      // 0 -> He
+        "l l",      // 1 -> ll
+        "He ll",    // 2 -> Hell
+        "Hell o",   // 3 -> Hello
+        "u s",      // 4 -> us
+        "e r",      // 5 -> er
+        "us er",    // 6 -> user
+        "' m",      // 7 -> 'm
+        "1 2",      // 8 -> 12
+        "12 3",     // 9 -> 123
+        "4 5",      // 10 -> 45
+        "Ġ H",      // 11 -> ĠH
+        "ĠH i",     // 12 -> ĠHi
+        "e l",      // 13 -> el (higher rank than "H e", so "Hello" uses He+ll+o, not H+el+lo)
+        "l o",      // 14 -> lo
+    ]
+
+    let w = std.bytes.Writer.new()
+    gguf_push_header(mut w, 8)
+    gguf_push_kv_str(mut w, "tokenizer.ggml.model", "gpt2")
+    gguf_push_kv_str(mut w, "tokenizer.ggml.pre", pre_kind)
+    gguf_push_kv_str_array(mut w, "tokenizer.ggml.tokens", vocab.view_of())
+    gguf_push_kv_i32_array(mut w, "tokenizer.ggml.token_type", types.view_of())
+    gguf_push_kv_str_array(mut w, "tokenizer.ggml.merges", clean_merges.view_of())
+    gguf_push_kv_u32(mut w, "tokenizer.ggml.bos_token_id", 273)
+    gguf_push_kv_u32(mut w, "tokenizer.ggml.eos_token_id", 276)
+    gguf_push_kv_bool(mut w, "tokenizer.ggml.add_bos_token", false)
+    w.into_vec()
+}
+
+/// Builds a small SentencePiece (SPM) GGUF buffer with `▁` pieces, scores, and `<0xHH>` byte tokens.
+priv fn build_spm_gguf() -> Vec<u8> {
+    let vocab: Vec<str> = [
+        "<unk>",      // 0 (Unknown = 2)
+        "<s>",        // 1 (Control = 3, BOS)
+        "</s>",       // 2 (Control = 3, EOS)
+        "▁",          // 3
+        "H",          // 4
+        "e",          // 5
+        "l",          // 6
+        "o",          // 7
+        "w",          // 8
+        "r",          // 9
+        "d",          // 10
+        "▁H",         // 11
+        "He",         // 12
+        "ll",         // 13
+        "▁He",        // 14
+        "▁Hell",      // 15
+        "▁Hello",     // 16
+        "▁w",         // 17
+        "▁wo",        // 18
+        "▁wor",       // 19
+        "▁worl",      // 20
+        "▁world",     // 21
+        "<0x0A>",     // 22 (Byte = 6, '\n')
+        "<0xF0>",     // 23 (Byte = 6, emoji byte 0)
+        "<0x9F>",     // 24 (Byte = 6, emoji byte 1)
+        "<0x98>",     // 25 (Byte = 6, emoji byte 2)
+        "<0x80>",     // 26 (Byte = 6, emoji byte 3)
+        "Hell",       // 27
+        "Hello",      // 28
+    ]
+    let scores: Vec<f32> = [
+        0.0,     // 0 <unk>
+        0.0,     // 1 <s>
+        0.0,     // 2 </s>
+        -10.0,   // 3 ▁
+        -10.0,   // 4 H
+        -10.0,   // 5 e
+        -10.0,   // 6 l
+        -10.0,   // 7 o
+        -10.0,   // 8 w
+        -10.0,   // 9 r
+        -10.0,   // 10 d
+        -2.0,    // 11 ▁H (higher than He = -5.0, so ▁+H merges first!)
+        -5.0,    // 12 He
+        -3.0,    // 13 ll
+        -1.5,    // 14 ▁He
+        -1.2,    // 15 ▁Hell
+        -0.5,    // 16 ▁Hello
+        -2.0,    // 17 ▁w
+        -1.8,    // 18 ▁wo
+        -1.5,    // 19 ▁wor
+        -1.2,    // 20 ▁worl
+        -0.5,    // 21 ▁world
+        0.0,     // 22 <0x0A>
+        0.0,     // 23 <0xF0>
+        0.0,     // 24 <0x9F>
+        0.0,     // 25 <0x98>
+        0.0,     // 26 <0x80>
+        -2.5,    // 27 Hell
+        -1.0,    // 28 Hello
+    ]
+    let types: Vec<i32> = [
+        2, 3, 3,
+        1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1,
+        6, 6, 6, 6, 6,
+        1, 1,
+    ]
+
+    let w = std.bytes.Writer.new()
+    gguf_push_header(mut w, 6)
+    gguf_push_kv_str(mut w, "tokenizer.ggml.model", "llama")
+    gguf_push_kv_str_array(mut w, "tokenizer.ggml.tokens", vocab.view_of())
+    gguf_push_kv_f32_array(mut w, "tokenizer.ggml.scores", scores.view_of())
+    gguf_push_kv_i32_array(mut w, "tokenizer.ggml.token_type", types.view_of())
+    gguf_push_kv_u32(mut w, "tokenizer.ggml.bos_token_id", 1)
+    gguf_push_kv_u32(mut w, "tokenizer.ggml.eos_token_id", 2)
+    w.into_vec()
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "gpt2 byte to codepoint bijection across all 256 bytes" {
+    assert byte_to_gpt2_cp(0x20) == 0x0120
+    assert byte_to_gpt2_cp(0x0A) == 0x010A
+    assert byte_to_gpt2_cp(0x00) == 0x0100
+    assert byte_to_gpt2_cp(0x7F) == 0x0121
+    assert byte_to_gpt2_cp(0xA0) == 0x0142
+    assert byte_to_gpt2_cp(0xAD) == 0x0143
+    assert byte_to_gpt2_cp(0x21) == 0x0021
+    assert byte_to_gpt2_cp(0x7E) == 0x007E
+    assert byte_to_gpt2_cp(0xA1) == 0x00A1
+    assert byte_to_gpt2_cp(0xFF) == 0x00FF
+
+    let seen: Set<u32> = Set.new()
+    for b in 0..256 {
+        let byte = b.to_u8()
+        let cp = byte_to_gpt2_cp(byte)
+        assert cp >= 0x21 && cp <= 0x0143
+        assert seen.insert(cp)
+        assert gpt2_cp_to_byte(cp) == .Some(byte)
+    }
+    assert seen.len() == 256
+
+    // Out-of-bijection codepoints return None
+    assert gpt2_cp_to_byte(0x0000) == .None
+    assert gpt2_cp_to_byte(0x0020) == .None
+    assert gpt2_cp_to_byte(0x000A) == .None
+    assert gpt2_cp_to_byte(0x007F) == .None
+    assert gpt2_cp_to_byte(0x00AD) == .None
+    assert gpt2_cp_to_byte(0x0144) == .None
+    assert gpt2_cp_to_byte(0x1F600) == .None
+}
+
+test "bpe encode decode merges contractions digits and special tokens" {
+    let raw = build_bpe_gguf("llama-bpe")
+    let tok = Tokenizer.from_gguf(raw.view_of())?
+
+    assert tok.kind == .Bpe
+    assert tok.pre_kind == "llama-bpe"
+    assert tok.vocab_size() == 277
+    assert tok.bos_id == .Some(273)
+    assert tok.eos_id == .Some(276)
+    assert tok.eot_id == .Some(276)
+    assert !tok.add_bos
+    assert !tok.add_space_prefix
+    assert tok.is_stop_token(276)
+    assert !tok.is_stop_token(275)
+    assert tok.is_special_token(273)
+    assert tok.is_special_token(274)
+    assert tok.is_special_token(275)
+    assert tok.is_special_token(276)
+    assert !tok.is_special_token(259)
+
+    // Special token greedy longest-first matching + BPE merges + newline
+    let prompt = "<|im_start|>user\nHello<|im_end|>"
+    let ids = tok.encode(prompt, .{ add_bos: false, parse_special: true })
+    assert ids.len() == 5
+    assert ids[0] == 275        // <|im_start|> (NOT <|im|>)
+    assert ids[1] == 262        // user
+    assert ids[2] == 0x0A       // Ċ ('\n')
+    assert ids[3] == 259        // Hello
+    assert ids[4] == 276        // <|im_end|>
+
+    assert tok.decode(ids.view_of(), true) == "user\nHello"
+    assert tok.decode(ids.view_of(), false) == prompt
+
+    // BOS prepending
+    let with_bos = tok.encode("Hello", .{ add_bos: true, parse_special: true })
+    assert with_bos.len() == 2
+    assert with_bos[0] == 273
+    assert with_bos[1] == 259
+    assert tok.decode(with_bos.view_of(), true) == "Hello"
+
+    // Contraction splitting ("I'm")
+    let contr = tok.encode("I'm", .{ add_bos: false, parse_special: false })
+    assert contr.len() == 2
+    assert contr[0] == 'I'
+    assert contr[1] == 263      // "'m"
+    assert tok.decode(contr.view_of(), true) == "I'm"
+
+    // Llama-3 digit chunking: 1..3 digits ("12345" -> "123", "45")
+    let llama_digits = tok.encode("12345", .{ add_bos: false, parse_special: false })
+    assert llama_digits.len() == 2
+    assert llama_digits[0] == 267 // "123"
+    assert llama_digits[1] == 268 // "45"
+    assert tok.decode(llama_digits.view_of(), true) == "12345"
+
+    // Qwen-2 digit chunking: single digits ("12345" -> "1","2","3","4","5")
+    let qwen_raw = build_bpe_gguf("qwen2")
+    let qwen_tok = Tokenizer.from_gguf(qwen_raw.view_of())?
+    let qwen_digits = qwen_tok.encode("12345", .{ add_bos: false, parse_special: false })
+    assert qwen_digits.len() == 5
+    assert qwen_digits[0] == '1'
+    assert qwen_digits[1] == '2'
+    assert qwen_digits[2] == '3'
+    assert qwen_digits[3] == '4'
+    assert qwen_digits[4] == '5'
+    assert qwen_tok.decode(qwen_digits.view_of(), true) == "12345"
+
+    // parse_special = false encodes special token text literally
+    let literal = tok.encode("<|im|>", .{ add_bos: false, parse_special: false })
+    assert literal.len() > 1
+    assert tok.decode(literal.view_of(), true) == "<|im|>"
+}
+
+test "utf8 stream decoder reconstructs emoji split across multiple bpe tokens" {
+    let raw = build_bpe_gguf("llama-bpe")
+    let tok = Tokenizer.from_gguf(raw.view_of())?
+
+    // "Hi 😀!" -> 'H','i',' ' + 4 raw UTF-8 bytes of 😀 (F0 9F 98 80) + '!'
+    let ids = tok.encode(" Hi 😀!", .{ add_bos: false, parse_special: false })
+    assert tok.decode(ids.view_of(), true) == " Hi 😀!"
+
+    // Confirm the 4 UTF-8 bytes of 😀 are separate byte tokens
+    let found_f0 = false
+    for i in 0..ids.len() {
+        if ids[i] == 0xF0 {
+            found_f0 = true
+        }
+    }
+    assert found_f0
+
+    // Stream token-by-token through Utf8StreamDecoder
+    let dec = Utf8StreamDecoder.new()
+    let piece_buf = std.bytes.Bytes.new()
+    let assembled: str = ""
+    let empty_steps: u64 = 0
+    for i in 0..ids.len() {
+        piece_buf.clear()
+        tok.decode_token_bytes(ids[i], true, mut piece_buf)
+        let piece = dec.push_bytes(piece_buf.view_of())
+        if piece.is_empty() {
+            empty_steps += 1
+        } else {
+            assembled.push(piece)
+        }
+    }
+    let tail = dec.flush()
+    assert tail.is_empty()
+    assert empty_steps >= 3
+    assert assembled == " Hi 😀!"
+
+    // Edge cases: invalid lead, invalid continuation, truncated flush, clear
+    let d2 = Utf8StreamDecoder.new()
+    assert d2.push_bytes([0xF0]) == ""
+    assert d2.push_bytes([0x9F]) == ""
+    assert d2.flush() == "\u{FFFD}"
+    assert d2.flush() == ""
+
+    // Overlong 3-byte sequence E0 80 AF -> three replacement chars
+    let d3 = Utf8StreamDecoder.new()
+    assert d3.push_bytes([0xE0]) == ""
+    assert d3.push_bytes([0x80]) == "\u{FFFD}\u{FFFD}"
+    assert d3.push_bytes([0xAF]) == "\u{FFFD}"
+
+    // Truncated prefix followed by ASCII emits U+FFFD then ASCII
+    assert d3.push_bytes([0xC2]) == ""
+    assert d3.push_bytes([0x41]) == "\u{FFFD}A"
+
+    // clear() discards buffered incomplete bytes
+    assert d3.push_bytes([0xF0, 0x9F]) == ""
+    d3.clear()
+    assert d3.flush() == ""
+    assert d3.push_bytes("ok") == "ok"
+}
+
+test "spm encode decode with space prefix scores and byte fallback" {
+    let raw = build_spm_gguf()
+    let tok = Tokenizer.from_gguf(raw.view_of())?
+
+    assert tok.kind == .Spm
+    assert tok.add_bos
+    assert tok.add_space_prefix
+    assert tok.bos_id == .Some(1)
+    assert tok.eos_id == .Some(2)
+    assert tok.is_stop_token(2)
+    assert tok.is_special_token(1)
+    assert tok.is_special_token(2)
+    assert !tok.is_special_token(16)
+
+    // Score-driven merges with ▁ space prefix & space replacement
+    let ids = tok.encode("Hello world", .{ add_bos: true, parse_special: false })
+    assert ids.len() == 3
+    assert ids[0] == 1      // <s>
+    assert ids[1] == 16     // ▁Hello
+    assert ids[2] == 21     // ▁world
+    assert tok.decode(ids.view_of(), true) == "Hello world"
+    assert tok.decode(ids.view_of(), false) == "<s> Hello world"
+
+    // After a special token, SPM does not prepend an extra ▁
+    let after_sp = tok.encode("<s>Hello", .{ add_bos: false, parse_special: true })
+    assert after_sp.len() == 2
+    assert after_sp[0] == 1     // <s>
+    assert after_sp[1] == 28    // Hello (without ▁)
+    assert tok.decode(after_sp.view_of(), true) == "Hello"
+
+    // <0xHH> byte fallback for '\n' and 4-byte emoji 😀
+    let fb = tok.encode("Hello\n😀", .{ add_bos: false, parse_special: false })
+    assert fb.len() == 6
+    assert fb[0] == 16      // ▁Hello
+    assert fb[1] == 22      // <0x0A>
+    assert fb[2] == 23      // <0xF0>
+    assert fb[3] == 24      // <0x9F>
+    assert fb[4] == 25      // <0x98>
+    assert fb[5] == 26      // <0x80>
+    assert tok.decode(fb.view_of(), true) == "Hello\n😀"
+}
+
+test "build grammar vocab exports csr offsets raw bytes stop and special ids" {
+    // BPE grammar vocab
+    let bpe_tok = Tokenizer.from_gguf(build_bpe_gguf("llama-bpe").view_of())?
+    let gv = bpe_tok.build_grammar_vocab()
+    let n = bpe_tok.vocab_size()
+    assert gv.offsets.len() == n + 1
+    assert gv.offsets[0] == 0
+    assert gv.offsets[n].to_u64() == gv.data.len()
+
+    // Token 0x20 ('Ġ') decodes to raw byte 0x20 (' ')
+    let s20 = gv.offsets[0x20].to_u64()
+    let e20 = gv.offsets[0x21].to_u64()
+    assert e20 - s20 == 1
+    assert gv.data[s20] == ' '
+
+    // Token 0x0A ('Ċ') decodes to raw byte 0x0A ('\n')
+    let s0a = gv.offsets[0x0A].to_u64()
+    let e0a = gv.offsets[0x0B].to_u64()
+    assert e0a - s0a == 1
+    assert gv.data[s0a] == '\n'
+
+    // Token 270 ("ĠHi") decodes to " Hi"
+    let s_hi = gv.offsets[270].to_u64()
+    let e_hi = gv.offsets[271].to_u64()
+    assert std.bytes.eq(gv.data.view_of()[s_hi..e_hi], " Hi")
+
+    // Special tokens have zero-length slices and are listed in stop_ids / special_ids
+    assert gv.offsets[273] == gv.offsets[274]
+    assert gv.offsets[275] == gv.offsets[276]
+    assert gv.offsets[276] == gv.offsets[277]
+    assert gv.stop_ids.len() == 1
+    assert gv.stop_ids[0] == 276
+    assert gv.special_ids.len() == 4
+    assert gv.special_ids[0] == 273
+    assert gv.special_ids[1] == 274
+    assert gv.special_ids[2] == 275
+    assert gv.special_ids[3] == 276
+
+    // SPM grammar vocab: ▁Hello -> " Hello", <0x0A> -> "\n"
+    let spm_tok = Tokenizer.from_gguf(build_spm_gguf().view_of())?
+    let sgv = spm_tok.build_grammar_vocab()
+    assert sgv.offsets.len() == spm_tok.vocab_size() + 1
+    assert sgv.offsets[spm_tok.vocab_size()].to_u64() == sgv.data.len()
+    let sh0 = sgv.offsets[16].to_u64()
+    let sh1 = sgv.offsets[17].to_u64()
+    assert std.bytes.eq(sgv.data.view_of()[sh0..sh1], " Hello")
+    let sn0 = sgv.offsets[22].to_u64()
+    let sn1 = sgv.offsets[23].to_u64()
+    assert sn1 - sn0 == 1 && sgv.data[sn0] == '\n'
+    assert sgv.stop_ids.len() == 1 && sgv.stop_ids[0] == 2
+}
+
+test "from_gguf handles non utf8 token bytes and reports invalid or missing metadata" {
+    // Non-UTF-8 raw byte token inside GGUF decodes lossily without crashing
+    let w = std.bytes.Writer.new()
+    gguf_push_header(mut w, 2)
+    gguf_push_kv_str(mut w, "tokenizer.ggml.model", "gpt2")
+    gguf_push_str(mut w, "tokenizer.ggml.tokens")
+    w.push_u32_le(gguf.ValueType.Array.to_u32())
+    w.push_u32_le(gguf.ValueType.String.to_u32())
+    w.push_u64_le(2)
+    gguf_push_str(mut w, "ok")
+    gguf_push_raw_str(mut w, [0xFF, 0xFE])
+    let lossy_buf = w.into_vec()
+    let tok = Tokenizer.from_gguf(lossy_buf.view_of())?
+    assert tok.vocab_size() == 2
+    assert tok.vocab[0] == "ok"
+    assert tok.vocab[1] == "\u{FFFD}\u{FFFD}"
+
+    // Invalid GGUF magic fails with Error.InvalidGguf
+    let bad_magic = try Tokenizer.from_gguf("NOPE")
+    assert bad_magic is .Err(.InvalidGguf { status: .BadMagic })
+
+    // Valid GGUF header without tokenizer.ggml.tokens fails with Error.MissingKey
+    let w2 = std.bytes.Writer.new()
+    gguf_push_header(mut w2, 1)
+    gguf_push_kv_str(mut w2, "tokenizer.ggml.model", "gpt2")
+    let no_tokens = w2.into_vec()
+    let missing = try Tokenizer.from_gguf(no_tokens.view_of())
+    assert missing is .Err(.MissingKey { .. })
+}
+
+test "bpe pretokenizer whitespace unicode contractions and default kind inference" {
+    let tok = Tokenizer.from_gguf(build_bpe_gguf("llama-bpe").view_of())?
+
+    // Leading spaces before newline stay with newline; last space attaches to " Hi" (id 270)
+    let ws = tok.encode("  \n  Hi", .{ add_bos: false, parse_special: false })
+    assert tok.decode(ws.view_of(), true) == "  \n  Hi"
+    assert ws[ws.len() - 1] == 270 // "ĠHi"
+
+    // Non-ASCII UTF-8 letters & punctuation round-trip cleanly
+    let uni = tok.encode("café naïve! I'LL we'RE you'VE she'D it'S don'T", .{ add_bos: false, parse_special: false })
+    assert tok.decode(uni.view_of(), true) == "café naïve! I'LL we'RE you'VE she'D it'S don'T"
+
+    // Out-of-bounds token IDs are ignored safely during decode
+    let oob_buf = std.bytes.Bytes.new()
+    tok.decode_token_bytes(999_999, false, mut oob_buf)
+    assert oob_buf.is_empty()
+    assert tok.decode([259, 999_999], true) == "Hello"
+
+    // Utf8StreamDecoder rejects UTF-16 surrogates (ED A0 80) and > U+10FFFF (F4 90 80 80)
+    let d = Utf8StreamDecoder.new()
+    assert d.push_bytes([0xED, 0xA0, 0x80]) == "\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert d.push_bytes([0xF4, 0x90, 0x80, 0x80]) == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+    assert d.flush() == ""
+
+    // Default model kind: merges present -> Bpe; merges absent -> Spm; detects <|eot_id|>
+    let toks_bpe: Vec<str> = ["a", "b", "ab", "<|eot_id|>"]
+    let m_bpe: Vec<str> = ["a b"]
+    let wb = std.bytes.Writer.new()
+    gguf_push_header(mut wb, 2)
+    gguf_push_kv_str_array(mut wb, "tokenizer.ggml.tokens", toks_bpe.view_of())
+    gguf_push_kv_str_array(mut wb, "tokenizer.ggml.merges", m_bpe.view_of())
+    let inferred_bpe = Tokenizer.from_gguf(wb.into_vec().view_of())?
+    assert inferred_bpe.kind == .Bpe
+    assert inferred_bpe.eot_id == .Some(3)
+    assert inferred_bpe.is_stop_token(3)
+
+    let toks_spm: Vec<str> = ["▁a", "<|end_of_text|>"]
+    let ws2 = std.bytes.Writer.new()
+    gguf_push_header(mut ws2, 1)
+    gguf_push_kv_str_array(mut ws2, "tokenizer.ggml.tokens", toks_spm.view_of())
+    let inferred_spm = Tokenizer.from_gguf(ws2.into_vec().view_of())?
+    assert inferred_spm.kind == .Spm
+    assert inferred_spm.add_bos
+    assert inferred_spm.add_space_prefix
+    assert inferred_spm.is_stop_token(1)
+}

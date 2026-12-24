@@ -1,0 +1,886 @@
+namespace llama.core
+
+// ---------------------------------------------------------------------------
+// Exact scalar f64 reference implementations for all 7 GGML formats
+// ---------------------------------------------------------------------------
+
+priv fn ref_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn ref_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn ref_f16_to_f64(bits: u16) -> f64 {
+    std.f16.from_bits(bits).to_f64()
+}
+
+priv fn ref_bf16_to_f64(bits: u16) -> f64 {
+    std.f32.from_bits(bits.to_u32() << 16).to_f64()
+}
+
+priv fn ref_dot_f32(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..cols {
+        let w = std.f32.from_bits(ref_u32_le(row_bytes, i * 4)).to_f64()
+        acc += w * x[i].to_f64()
+    }
+    acc
+}
+
+priv fn ref_dot_f16(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..cols {
+        let w = ref_f16_to_f64(ref_u16_le(row_bytes, i * 2))
+        acc += w * x[i].to_f64()
+    }
+    acc
+}
+
+priv fn ref_dot_bf16(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..cols {
+        let w = ref_bf16_to_f64(ref_u16_le(row_bytes, i * 2))
+        acc += w * x[i].to_f64()
+    }
+    acc
+}
+
+priv fn ref_dot_q4_0(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    let n_blocks = cols / 32
+    for b in 0..n_blocks {
+        let bo = b * 18
+        let base = b * 32
+        let d = ref_f16_to_f64(ref_u16_le(row_bytes, bo))
+        for j in 0..16 {
+            let packed = row_bytes[bo + 2 + j]
+            let q0 = (packed & 0x0F).to_i32() - 8
+            let q1 = (packed >> 4).to_i32() - 8
+            acc += (d * q0.to_f64()) * x[base + j].to_f64()
+            acc += (d * q1.to_f64()) * x[base + 16 + j].to_f64()
+        }
+    }
+    acc
+}
+
+priv fn ref_dot_q8_0(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    let n_blocks = cols / 32
+    for b in 0..n_blocks {
+        let bo = b * 34
+        let base = b * 32
+        let d = ref_f16_to_f64(ref_u16_le(row_bytes, bo))
+        for j in 0..32 {
+            let q = row_bytes[bo + 2 + j].to_i8().to_f64()
+            acc += (d * q) * x[base + j].to_f64()
+        }
+    }
+    acc
+}
+
+priv fn ref_q4_k_scale_min(row_bytes: [u8], scales_off: u64, j: u64) -> (u8, u8) {
+    if j < 4 {
+        (row_bytes[scales_off + j] & 63, row_bytes[scales_off + j + 4] & 63)
+    } else {
+        let sc = (row_bytes[scales_off + j + 4] & 0x0F) | ((row_bytes[scales_off + j - 4] >> 6) << 4)
+        let m = (row_bytes[scales_off + j + 4] >> 4) | ((row_bytes[scales_off + j] >> 6) << 4)
+        (sc, m)
+    }
+}
+
+priv fn ref_dot_q4_k(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    let n_blocks = cols / 256
+    for sb in 0..n_blocks {
+        let bo = sb * 144
+        let base = sb * 256
+        let d = ref_f16_to_f64(ref_u16_le(row_bytes, bo))
+        let dmin = ref_f16_to_f64(ref_u16_le(row_bytes, bo + 2))
+        let scales_off = bo + 4
+        for g in 0..4 {
+            let (sc1, m1) = ref_q4_k_scale_min(row_bytes, scales_off, 2 * g)
+            let (sc2, m2) = ref_q4_k_scale_min(row_bytes, scales_off, 2 * g + 1)
+            let d1 = d * sc1.to_f64()
+            let min1 = dmin * m1.to_f64()
+            let d2 = d * sc2.to_f64()
+            let min2 = dmin * m2.to_f64()
+            let q_off = bo + 16 + g * 32
+            let g_base = base + g * 64
+            for l in 0..32 {
+                let packed = row_bytes[q_off + l]
+                let w1 = d1 * (packed & 0x0F).to_f64() - min1
+                let w2 = d2 * (packed >> 4).to_f64() - min2
+                acc += w1 * x[g_base + l].to_f64()
+                acc += w2 * x[g_base + 32 + l].to_f64()
+            }
+        }
+    }
+    acc
+}
+
+priv fn ref_dot_q6_k(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    let n_blocks = cols / 256
+    for sb in 0..n_blocks {
+        let bo = sb * 210
+        let sb_base = sb * 256
+        let d = ref_f16_to_f64(ref_u16_le(row_bytes, bo + 208))
+        for h in 0..2 {
+            let ql_base = bo + h * 64
+            let qh_base = bo + 128 + h * 32
+            let sc_base = bo + 192 + h * 8
+            let half_base = sb_base + h * 128
+            for l in 0..32 {
+                let is = l / 16
+                let ql0 = row_bytes[ql_base + l]
+                let ql1 = row_bytes[ql_base + l + 32]
+                let qh = row_bytes[qh_base + l]
+                let q1 = ((ql0 & 0x0F) | ((qh & 3) << 4)).to_i32() - 32
+                let q2 = ((ql1 & 0x0F) | (((qh >> 2) & 3) << 4)).to_i32() - 32
+                let q3 = ((ql0 >> 4) | (((qh >> 4) & 3) << 4)).to_i32() - 32
+                let q4 = ((ql1 >> 4) | (((qh >> 6) & 3) << 4)).to_i32() - 32
+                let s0 = row_bytes[sc_base + is].to_i8().to_f64()
+                let s2 = row_bytes[sc_base + is + 2].to_i8().to_f64()
+                let s4 = row_bytes[sc_base + is + 4].to_i8().to_f64()
+                let s6 = row_bytes[sc_base + is + 6].to_i8().to_f64()
+                acc += (d * s0 * q1.to_f64()) * x[half_base + l].to_f64()
+                acc += (d * s2 * q2.to_f64()) * x[half_base + l + 32].to_f64()
+                acc += (d * s4 * q3.to_f64()) * x[half_base + l + 64].to_f64()
+                acc += (d * s6 * q4.to_f64()) * x[half_base + l + 96].to_f64()
+            }
+        }
+    }
+    acc
+}
+
+priv fn ref_dot_q5_0(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    let n_blocks = cols / 32
+    for b in 0..n_blocks {
+        let bo = b * 22
+        let d = ref_f16_to_f64(std.bytes.load_u16_le(row_bytes, bo))
+        let qh = std.bytes.load_u32_le(row_bytes, bo + 2)
+        for j in 0..16 {
+            let p = row_bytes[bo + 6 + j]
+            let q0 = ((p & 0x0F) | (((qh >> j.to_u32()) & 1u32) << 4).to_u8()).to_i32() - 16
+            let q1 = ((p >> 4) | (((qh >> (j + 16).to_u32()) & 1u32) << 4).to_u8()).to_i32() - 16
+            acc += d * q0.to_f64() * x[b * 32 + j].to_f64()
+            acc += d * q1.to_f64() * x[b * 32 + 16 + j].to_f64()
+        }
+    }
+    acc
+}
+
+priv fn ref_dot_q5_k(row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let acc: f64 = 0.0
+    let n_blocks = cols / 256
+    for sb in 0..n_blocks {
+        let bo = sb * 176
+        let d = ref_f16_to_f64(std.bytes.load_u16_le(row_bytes, bo))
+        let dmin = ref_f16_to_f64(std.bytes.load_u16_le(row_bytes, bo + 2))
+        let scales_off = bo + 4
+        let qh_off = bo + 16
+        for g in 0..4 {
+            let (sc1, m1) = unpack_q4_k_scale_min(row_bytes, scales_off, 2 * g)
+            let (sc2, m2) = unpack_q4_k_scale_min(row_bytes, scales_off, 2 * g + 1)
+            let d1 = d * sc1.to_f64()
+            let min1 = dmin * m1.to_f64()
+            let d2 = d * sc2.to_f64()
+            let min2 = dmin * m2.to_f64()
+            let u1 = (1u64 << (2 * g)).to_u8()
+            let u2 = (1u64 << (2 * g + 1)).to_u8()
+            let q_off = bo + 48 + g * 32
+            for l in 0..32 {
+                let p = row_bytes[q_off + l]
+                let hb = row_bytes[qh_off + l]
+                let q1 = (p & 0x0F).to_f64() + (if (hb & u1) != 0 { 16.0 } else { 0.0 })
+                let q2 = (p >> 4).to_f64() + (if (hb & u2) != 0 { 16.0 } else { 0.0 })
+                acc += (d1 * q1 - min1) * x[sb * 256 + g * 64 + l].to_f64()
+                acc += (d2 * q2 - min2) * x[sb * 256 + g * 64 + 32 + l].to_f64()
+            }
+        }
+    }
+    acc
+}
+
+priv fn ref_dot_row(quant: QuantType, row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    match quant {
+        .F32 => ref_dot_f32(row_bytes, x, cols),
+        .F16 => ref_dot_f16(row_bytes, x, cols),
+        .BF16 => ref_dot_bf16(row_bytes, x, cols),
+        .Q4_0 => ref_dot_q4_0(row_bytes, x, cols),
+        .Q5_0 => ref_dot_q5_0(row_bytes, x, cols),
+        .Q8_0 => ref_dot_q8_0(row_bytes, x, cols),
+        .Q4_K => ref_dot_q4_k(row_bytes, x, cols),
+        .Q5_K => ref_dot_q5_k(row_bytes, x, cols),
+        .Q6_K => ref_dot_q6_k(row_bytes, x, cols),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test encoding and tolerance helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFF).to_u8())
+    out.push((v >> 8).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push((v >> 24).to_u8())
+}
+
+priv fn push_f16_le(mut out: Vec<u8>, v: f32) {
+    push_u16_le(mut out, std.f16.to_bits(v.to_f16()))
+}
+
+priv fn push_bf16_le(mut out: Vec<u8>, v: f32) {
+    push_u16_le(mut out, (v.to_bits() >> 16).to_u16())
+}
+
+priv fn push_f32_le(mut out: Vec<u8>, v: f32) {
+    push_u32_le(mut out, v.to_bits())
+}
+
+priv fn draw_f32_unit(mut t: std.Tape) -> f32 {
+    t.int_span(-1000, 1000).to_f32() * 0.005
+}
+
+priv fn draw_f16_scale(mut t: std.Tape) -> u16 {
+    let v = t.int_span(-200, 200).to_f32() * 0.01
+    std.f16.to_bits(v.to_f16())
+}
+
+priv fn draw_pos_f16_scale(mut t: std.Tape) -> u16 {
+    let v = t.uint_span(1, 200).to_f32() * 0.005
+    std.f16.to_bits(v.to_f16())
+}
+
+priv fn draw_act_vec(mut t: std.Tape, n: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        x.push(draw_f32_unit(mut t))
+    }
+    x
+}
+
+priv fn dequant_q8_act(q8: Q8ActBuf, cols: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(cols)
+    for i in 0..cols {
+        out.push(q8.scales[i / 32] * q8.qs[i].to_f32())
+    }
+    out
+}
+
+priv fn close_f64(got: f32, want: f64, rel_tol: f64, abs_scale: f64) -> bool {
+    if got.is_nan() || got.is_infinite() { return false }
+    let err = (got.to_f64() - want).abs()
+    let denom = want.abs()
+    let bound = rel_tol * (if denom > abs_scale { denom } else { abs_scale }) + 1.0e-5
+    err <= bound
+}
+
+priv fn dequant_abs_sum(quant: QuantType, row_bytes: [u8], x: [f32], cols: u64) -> f64 {
+    let w: Vec<f32> = Vec.filled<f32>(cols, 0.0)
+    dequant_row(quant, row_bytes, cols, mut w)
+    let acc: f64 = 0.0
+    for i in 0..cols {
+        acc += w[i].to_f64().abs() * x[i].to_f64().abs()
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Scalar helpers and Q8 activation quantization tests
+// ---------------------------------------------------------------------------
+
+test "f16_to_f32, bf16_to_f32, and needs_q8_act handle edges and all QuantType variants" {
+    assert f16_to_f32(0x0000) == 0.0
+    assert f16_to_f32(0x8000).to_bits() == 0x8000_0000
+    assert f16_to_f32(0x3C00) == 1.0
+    assert f16_to_f32(0xC000) == -2.0
+    assert f16_to_f32(0x3800) == 0.5
+    assert f16_to_f32(0x7BFF) == 65504.0
+    assert f16_to_f32(0x7C00).is_infinite()
+    assert f16_to_f32(0x7E00).is_nan()
+    assert (f16_to_f32(0x0001) - 5.9604645e-8).abs() < 1.0e-12
+
+    assert bf16_to_f32(0x0000) == 0.0
+    assert bf16_to_f32(0x8000).to_bits() == 0x8000_0000
+    assert bf16_to_f32(0x3F80) == 1.0
+    assert bf16_to_f32(0xC000) == -2.0
+    assert bf16_to_f32(0x3F00) == 0.5
+    assert bf16_to_f32(0x4049) == 3.140625
+    assert bf16_to_f32(0x7F80).is_infinite()
+    assert bf16_to_f32(0x7FC0).is_nan()
+
+    assert !needs_q8_act(.F32)
+    assert !needs_q8_act(.F16)
+    assert !needs_q8_act(.BF16)
+    assert needs_q8_act(.Q4_0)
+    assert needs_q8_act(.Q5_0)
+    assert needs_q8_act(.Q8_0)
+    assert needs_q8_act(.Q4_K)
+    assert needs_q8_act(.Q5_K)
+    assert needs_q8_act(.Q6_K)
+}
+
+test "Q8ActBuf.new rounds capacity up to 32 and quantize_row_q8_0 handles zeros, signs, and tails" {
+    let empty = Q8ActBuf.new(0)
+    assert empty.qs.len() == 0 && empty.scales.len() == 0 && empty.bsums.len() == 0
+
+    let buf = Q8ActBuf.new(50)
+    assert buf.qs.len() == 64 && buf.scales.len() == 2 && buf.bsums.len() == 2
+
+    let zeros: Vec<f32> = Vec.filled<f32>(32, 0.0)
+    quantize_row_q8_0(zeros, mut buf)
+    assert buf.len == 32 && buf.scales[0] == 0.0 && buf.bsums[0] == 0
+    for j in 0..32 { assert buf.qs[j] == 0 }
+
+    let row: Vec<f32> = Vec.filled<f32>(64, 0.0)
+    row[0] = 12.7
+    row[1] = -12.7
+    row[2] = 6.35
+    row[32] = -25.4
+    row[33] = 10.0
+    quantize_row_q8_0(row, mut buf)
+    assert buf.len == 64
+    assert (buf.scales[0] - 0.1).abs() < 1.0e-6
+    assert buf.qs[0] == 127 && buf.qs[1] == -127 && buf.qs[2] == 64
+    assert buf.bsums[0] == 64
+    assert (buf.scales[1] - 0.2).abs() < 1.0e-6
+    assert buf.qs[32] == -127 && buf.qs[33] == 50
+    assert buf.bsums[1] == -77
+
+    // Partial tail block (40 elems) clears padded lanes 40..64.
+    let partial: Vec<f32> = Vec.filled<f32>(40, 1.0)
+    partial[32] = -12.7
+    quantize_row_q8_0(partial, mut buf)
+    assert buf.len == 40
+    assert buf.qs[32] == -127
+    for j in 40..64 { assert buf.qs[j] == 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Hand-crafted exact GGML block tests for all 7 formats
+// ---------------------------------------------------------------------------
+
+test "hand-crafted F32, F16, and BF16 rows match exact dequantization and dot products across tail lengths" {
+    let lengths: [u64; 7] = [0, 1, 3, 4, 5, 9, 16]
+    for li in 0..lengths.len() {
+        let cols = lengths[li]
+        let f32_bytes: Vec<u8> = []
+        let f16_bytes: Vec<u8> = []
+        let bf16_bytes: Vec<u8> = []
+        let x: Vec<f32> = []
+        for i in 0..cols {
+            let w = (i.to_i32() - 5).to_f32() * 0.5
+            let xv = (i.to_i32() % 4 - 1).to_f32() * 0.25
+            push_f32_le(mut f32_bytes, w)
+            push_f16_le(mut f16_bytes, w)
+            push_bf16_le(mut bf16_bytes, w)
+            x.push(xv)
+        }
+        let out: Vec<f32> = Vec.filled<f32>(cols, 0.0)
+        let q8 = Q8ActBuf.new(cols)
+
+        dequant_row(.F32, f32_bytes, cols, mut out)
+        assert close_f64(dot_f32(out, x), ref_dot_f32(f32_bytes, x, cols), 1.0e-5, 1.0)
+        assert close_f64(dot_row(.F32, f32_bytes, x, q8, cols), ref_dot_f32(f32_bytes, x, cols), 1.0e-5, 1.0)
+
+        dequant_row(.F16, f16_bytes, cols, mut out)
+        assert close_f64(dot_f32(out, x), ref_dot_f16(f16_bytes, x, cols), 1.0e-5, 1.0)
+        assert close_f64(dot_row(.F16, f16_bytes, x, q8, cols), ref_dot_f16(f16_bytes, x, cols), 1.0e-5, 1.0)
+
+        dequant_row(.BF16, bf16_bytes, cols, mut out)
+        assert close_f64(dot_f32(out, x), ref_dot_bf16(bf16_bytes, x, cols), 1.0e-5, 1.0)
+        assert close_f64(dot_row(.BF16, bf16_bytes, x, q8, cols), ref_dot_bf16(bf16_bytes, x, cols), 1.0e-5, 1.0)
+    }
+}
+
+test "hand-crafted Q4_0 block verifies split low/high nibble ordering and exact sdot" {
+    let bytes: Vec<u8> = []
+    push_f16_le(mut bytes, 0.5)
+    // Byte j has low nibble = j (elem j -> (j - 8) * 0.5), high nibble = 15 - j (elem 16 + j -> (7 - j) * 0.5).
+    for j in 0..16 {
+        let lo = j.to_u8()
+        let hi = (15 - j).to_u8()
+        bytes.push(lo | (hi << 4))
+    }
+    assert bytes.len() == 18
+
+    let out: Vec<f32> = Vec.filled<f32>(32, 0.0)
+    dequant_row(.Q4_0, bytes, 32, mut out)
+    for j in 0..16 {
+        assert out[j] == (j.to_i32() - 8).to_f32() * 0.5
+        assert out[16 + j] == (7 - j.to_i32()).to_f32() * 0.5
+    }
+
+    // Activation with exact integer entries so Q8_0 quantization is lossless (amax = 127 -> d = 1.0).
+    let x: Vec<f32> = Vec.filled<f32>(32, 0.0)
+    for i in 0..32 {
+        x[i] = (i.to_i32() - 16).to_f32()
+    }
+    x[31] = 127.0
+    let q8 = Q8ActBuf.new(32)
+    quantize_row_q8_0(x, mut q8)
+    let want = ref_dot_q4_0(bytes, x, 32)
+    let got = dot_row(.Q4_0, bytes, x, q8, 32)
+    assert close_f64(got, want, 1.0e-5, 1.0)
+}
+
+test "hand-crafted Q8_0 block verifies signed i8 dequantization including -128 and 127" {
+    let bytes: Vec<u8> = []
+    push_f16_le(mut bytes, 0.25)
+    let qs: [i8; 32] = [
+        -128, -127, -64, -1, 0, 1, 64, 127,
+        -100, 100, -50, 50, -25, 25, -12, 12,
+        -7, 7, -3, 3, -2, 2, -1, 1,
+        15, -15, 31, -31, 63, -63, 120, -120,
+    ]
+    for j in 0..32 {
+        bytes.push(qs[j].to_u8())
+    }
+    assert bytes.len() == 34
+
+    let out: Vec<f32> = Vec.filled<f32>(32, 0.0)
+    dequant_row(.Q8_0, bytes, 32, mut out)
+    for j in 0..32 {
+        assert out[j] == qs[j].to_f32() * 0.25
+    }
+
+    let x: Vec<f32> = Vec.filled<f32>(32, 0.0)
+    for j in 0..32 { x[j] = (j.to_i32() * 3 - 45).to_f32() }
+    x[0] = 127.0
+    let q8 = Q8ActBuf.new(32)
+    quantize_row_q8_0(x, mut q8)
+    assert close_f64(dot_row(.Q8_0, bytes, x, q8, 32), ref_dot_q8_0(bytes, x, 32), 1.0e-5, 1.0)
+}
+
+test "hand-crafted Q4_K super-block exercises all 8 packed 6-bit scale/min slots and 4 nibble groups" {
+    let bytes: Vec<u8> = []
+    push_f16_le(mut bytes, 0.25)
+    push_f16_le(mut bytes, 0.125)
+    // Choose 8 distinct 6-bit scales and 8 distinct 6-bit mins exercising high 2-bit packing for j=4..8.
+    let sc: [u8; 8] = [3, 11, 27, 45, 5, 22, 39, 61]
+    let mn: [u8; 8] = [2, 14, 29, 51, 9, 19, 44, 58]
+    let scales: [u8; 12] = [0; 12]
+    for j in 0..4 {
+        scales[j] = (sc[j] & 63) | ((sc[j + 4] >> 4) << 6)
+        scales[j + 4] = (mn[j] & 63) | ((mn[j + 4] >> 4) << 6)
+        scales[j + 8] = (sc[j + 4] & 0x0F) | ((mn[j + 4] & 0x0F) << 4)
+    }
+    for i in 0..12 { bytes.push(scales[i]) }
+    for g in 0..4 {
+        for l in 0..32 {
+            let lo = ((g * 3 + l) % 16).to_u8()
+            let hi = ((15 - ((g * 5 + l) % 16))).to_u8()
+            bytes.push(lo | (hi << 4))
+        }
+    }
+    assert bytes.len() == 144
+
+    let out: Vec<f32> = Vec.filled<f32>(256, 0.0)
+    dequant_row(.Q4_K, bytes, 256, mut out)
+    for g in 0..4 {
+        let d1 = 0.25 * sc[2 * g].to_f32()
+        let m1 = 0.125 * mn[2 * g].to_f32()
+        let d2 = 0.25 * sc[2 * g + 1].to_f32()
+        let m2 = 0.125 * mn[2 * g + 1].to_f32()
+        for l in 0..32 {
+            let lo = ((g * 3 + l) % 16).to_f32()
+            let hi = (15 - ((g * 5 + l) % 16)).to_f32()
+            assert out[g * 64 + l] == d1 * lo - m1
+            assert out[g * 64 + 32 + l] == d2 * hi - m2
+        }
+    }
+
+    // Exact integer activations in [-127, 127] per 32-elem block (peak 127 -> d_x = 1.0) for lossless Q8 parity.
+    let x: Vec<f32> = Vec.filled<f32>(256, 0.0)
+    for b in 0..8 {
+        for j in 0..32 {
+            x[b * 32 + j] = ((j.to_i32() - 16) * 4 + b.to_i32()).to_f32()
+        }
+        x[b * 32] = 127.0
+    }
+    let q8 = Q8ActBuf.new(256)
+    quantize_row_q8_0(x, mut q8)
+    let want = ref_dot_q4_k(bytes, x, 256)
+    let got = dot_row(.Q4_K, bytes, x, q8, 256)
+    assert close_f64(got, want, 1.0e-5, 1.0)
+}
+
+test "hand-crafted Q6_K super-block exercises ql, all 4 qh 2-bit slices, and signed 16-elem scales" {
+    let bytes: Vec<u8> = []
+    // 128 bytes ql, 64 bytes qh, 16 signed scales, 2 bytes f16 d = 210 bytes.
+    for i in 0..128 {
+        bytes.push(((i * 37 + 13) & 0xFF).to_u8())
+    }
+    for i in 0..64 {
+        bytes.push(((i * 73 + 19) & 0xFF).to_u8())
+    }
+    let sc: [i8; 16] = [-12, 7, -5, 11, 3, -9, 15, -1, 8, -14, 6, -4, 13, -8, 2, -16]
+    for i in 0..16 {
+        bytes.push(sc[i].to_u8())
+    }
+    push_f16_le(mut bytes, 0.5)
+    assert bytes.len() == 210
+
+    let out: Vec<f32> = Vec.filled<f32>(256, 0.0)
+    dequant_row(.Q6_K, bytes, 256, mut out)
+
+    // Verify exact element-by-element agreement against the GGML Q6_K specification.
+    for h in 0..2 {
+        let ql_base = h * 64
+        let qh_base = 128 + h * 32
+        let sc_base = h * 8
+        let out_base = h * 128
+        for l in 0..32 {
+            let is = l / 16
+            let ql0 = bytes[ql_base + l]
+            let ql1 = bytes[ql_base + l + 32]
+            let qh = bytes[qh_base + l]
+            let q1 = ((ql0 & 0x0F) | ((qh & 3) << 4)).to_i32() - 32
+            let q2 = ((ql1 & 0x0F) | (((qh >> 2) & 3) << 4)).to_i32() - 32
+            let q3 = ((ql0 >> 4) | (((qh >> 4) & 3) << 4)).to_i32() - 32
+            let q4 = ((ql1 >> 4) | (((qh >> 6) & 3) << 4)).to_i32() - 32
+            assert out[out_base + l] == 0.5 * sc[sc_base + is].to_f32() * q1.to_f32()
+            assert out[out_base + l + 32] == 0.5 * sc[sc_base + is + 2].to_f32() * q2.to_f32()
+            assert out[out_base + l + 64] == 0.5 * sc[sc_base + is + 4].to_f32() * q3.to_f32()
+            assert out[out_base + l + 96] == 0.5 * sc[sc_base + is + 6].to_f32() * q4.to_f32()
+        }
+    }
+
+    let x: Vec<f32> = Vec.filled<f32>(256, 0.0)
+    for b in 0..8 {
+        for j in 0..32 {
+            x[b * 32 + j] = ((j.to_i32() - 16) * 2 + b.to_i32()).to_f32()
+        }
+        x[b * 32 + 1] = 127.0
+    }
+    let q8 = Q8ActBuf.new(256)
+    quantize_row_q8_0(x, mut q8)
+    let want = ref_dot_q6_k(bytes, x, 256)
+    let got = dot_row(.Q6_K, bytes, x, q8, 256)
+    assert close_f64(got, want, 1.0e-5, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Property-based tests (`verify.property`) across all 7 GGML formats
+// ---------------------------------------------------------------------------
+
+priv fn make_random_q4_0_row(mut t: std.Tape, blocks: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(blocks * 18)
+    for _ in 0..blocks {
+        push_u16_le(mut bytes, draw_f16_scale(mut t))
+        for _ in 0..16 {
+            bytes.push(t.uint_span(0, 255).to_u8())
+        }
+    }
+    bytes
+}
+
+priv fn make_random_q8_0_row(mut t: std.Tape, blocks: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(blocks * 34)
+    for _ in 0..blocks {
+        push_u16_le(mut bytes, draw_f16_scale(mut t))
+        for _ in 0..32 {
+            bytes.push(t.uint_span(0, 255).to_u8())
+        }
+    }
+    bytes
+}
+
+priv fn make_random_q4_k_row(mut t: std.Tape, super_blocks: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(super_blocks * 144)
+    for _ in 0..super_blocks {
+        push_u16_le(mut bytes, draw_pos_f16_scale(mut t))
+        push_u16_le(mut bytes, draw_pos_f16_scale(mut t))
+        for _ in 0..140 {
+            bytes.push(t.uint_span(0, 255).to_u8())
+        }
+    }
+    bytes
+}
+
+priv fn make_random_q6_k_row(mut t: std.Tape, super_blocks: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(super_blocks * 210)
+    for _ in 0..super_blocks {
+        for _ in 0..208 {
+            bytes.push(t.uint_span(0, 255).to_u8())
+        }
+        push_u16_le(mut bytes, draw_f16_scale(mut t))
+    }
+    bytes
+}
+
+test "SIMD quantized dot products match f64 reference across all 7 GGML formats" {
+    verify.property(name: "quant_float_formats", seed: 101, trials: 64) { mut t =>
+        let cols = t.uint_span(0, 64)
+        let x = draw_act_vec(mut t, cols)
+        let f32_b: Vec<u8> = Vec.with_capacity<u8>(cols * 4)
+        let f16_b: Vec<u8> = Vec.with_capacity<u8>(cols * 2)
+        let bf16_b: Vec<u8> = Vec.with_capacity<u8>(cols * 2)
+        for _ in 0..cols {
+            let w = draw_f32_unit(mut t)
+            push_f32_le(mut f32_b, w)
+            push_f16_le(mut f16_b, w)
+            push_bf16_le(mut bf16_b, w)
+        }
+        let q8 = Q8ActBuf.new(cols)
+        let deq: Vec<f32> = Vec.filled<f32>(cols, 0.0)
+
+        let s_f32 = dequant_abs_sum(.F32, f32_b, x, cols) * 1.0e-3
+        dequant_row(.F32, f32_b, cols, mut deq)
+        let ok_f32 = close_f64(dot_row(.F32, f32_b, x, q8, cols), ref_dot_row(.F32, f32_b, x, cols), 1.0e-4, s_f32)
+            && close_f64(dot_f32(deq, x), ref_dot_f32(f32_b, x, cols), 1.0e-4, s_f32)
+
+        let s_f16 = dequant_abs_sum(.F16, f16_b, x, cols) * 1.0e-3
+        dequant_row(.F16, f16_b, cols, mut deq)
+        let ok_f16 = close_f64(dot_row(.F16, f16_b, x, q8, cols), ref_dot_row(.F16, f16_b, x, cols), 1.0e-4, s_f16)
+            && close_f64(dot_f32(deq, x), ref_dot_f16(f16_b, x, cols), 1.0e-4, s_f16)
+
+        let s_bf16 = dequant_abs_sum(.BF16, bf16_b, x, cols) * 1.0e-3
+        dequant_row(.BF16, bf16_b, cols, mut deq)
+        let ok_bf16 = close_f64(dot_row(.BF16, bf16_b, x, q8, cols), ref_dot_row(.BF16, bf16_b, x, cols), 1.0e-4, s_bf16)
+            && close_f64(dot_f32(deq, x), ref_dot_bf16(bf16_b, x, cols), 1.0e-4, s_bf16)
+
+        ok_f32 && ok_f16 && ok_bf16
+    }
+
+    verify.property(name: "quant_q4_0_q8_0_parity", seed: 202, trials: 48) { mut t =>
+        let blocks = t.uint_span(1, 4)
+        let cols = blocks * 32
+        let x = draw_act_vec(mut t, cols)
+        let q8 = Q8ActBuf.new(cols)
+        quantize_row_q8_0(x, mut q8)
+        let x_q8_f32 = dequant_q8_act(q8, cols)
+        let deq: Vec<f32> = Vec.filled<f32>(cols, 0.0)
+
+        let b_q4 = make_random_q4_0_row(mut t, blocks)
+        dequant_row(.Q4_0, b_q4, cols, mut deq)
+        let ref_q4 = ref_dot_row(.Q4_0, b_q4, x_q8_f32, cols)
+        let scale_q4 = dequant_abs_sum(.Q4_0, b_q4, x_q8_f32, cols) * 1.0e-3
+        let ok_q4 = close_f64(dot_row(.Q4_0, b_q4, x, q8, cols), ref_q4, 1.0e-4, scale_q4)
+            && close_f64(dot_f32(deq, x_q8_f32), ref_q4, 1.0e-4, scale_q4)
+
+        let b_q8 = make_random_q8_0_row(mut t, blocks)
+        dequant_row(.Q8_0, b_q8, cols, mut deq)
+        let ref_q8 = ref_dot_row(.Q8_0, b_q8, x_q8_f32, cols)
+        let scale_q8 = dequant_abs_sum(.Q8_0, b_q8, x_q8_f32, cols) * 1.0e-3
+        let ok_q8 = close_f64(dot_row(.Q8_0, b_q8, x, q8, cols), ref_q8, 1.0e-4, scale_q8)
+            && close_f64(dot_f32(deq, x_q8_f32), ref_q8, 1.0e-4, scale_q8)
+
+        ok_q4 && ok_q8
+    }
+
+    verify.property(name: "quant_q4_k_q6_k_parity", seed: 303, trials: 32) { mut t =>
+        let sbs = t.uint_span(1, 2)
+        let cols = sbs * 256
+        let x = draw_act_vec(mut t, cols)
+        let q8 = Q8ActBuf.new(cols)
+        quantize_row_q8_0(x, mut q8)
+        let x_q8_f32 = dequant_q8_act(q8, cols)
+        let deq: Vec<f32> = Vec.filled<f32>(cols, 0.0)
+
+        let b_q4k = make_random_q4_k_row(mut t, sbs)
+        dequant_row(.Q4_K, b_q4k, cols, mut deq)
+        let ref_q4k = ref_dot_row(.Q4_K, b_q4k, x_q8_f32, cols)
+        let scale_q4k = dequant_abs_sum(.Q4_K, b_q4k, x_q8_f32, cols) * 1.0e-3
+        let ok_q4k = close_f64(dot_row(.Q4_K, b_q4k, x, q8, cols), ref_q4k, 1.0e-4, scale_q4k)
+            && close_f64(dot_f32(deq, x_q8_f32), ref_q4k, 1.0e-4, scale_q4k)
+
+        let b_q6k = make_random_q6_k_row(mut t, sbs)
+        dequant_row(.Q6_K, b_q6k, cols, mut deq)
+        let ref_q6k = ref_dot_row(.Q6_K, b_q6k, x_q8_f32, cols)
+        let scale_q6k = dequant_abs_sum(.Q6_K, b_q6k, x_q8_f32, cols) * 1.0e-3
+        let ok_q6k = close_f64(dot_row(.Q6_K, b_q6k, x, q8, cols), ref_q6k, 1.0e-4, scale_q6k)
+            && close_f64(dot_f32(deq, x_q8_f32), ref_q6k, 1.0e-4, scale_q6k)
+
+        ok_q4k && ok_q6k
+    }
+}
+
+test "exhaustive 0x00..=0xFF byte patterns and empty cols==0 rows match f64 reference across all formats" {
+    let empty_u8: Vec<u8> = []
+    let empty_f32: Vec<f32> = []
+    let empty_out: Vec<f32> = []
+    let empty_q8 = Q8ActBuf.new(0)
+    let all_quants: [QuantType; 7] = [.F32, .F16, .BF16, .Q4_0, .Q8_0, .Q4_K, .Q6_K]
+    for qi in 0..all_quants.len() {
+        let q = all_quants[qi]
+        dequant_row(q, empty_u8, 0, mut empty_out)
+        assert dot_row(q, empty_u8, empty_f32, empty_q8, 0) == 0.0
+    }
+    assert dot_f32(empty_f32, empty_f32) == 0.0
+
+    // 4 Q6_K super-blocks (1024 elems): hits all 256 byte values in ql and qh, plus -128..=127 scales.
+    let cols: u64 = 1024
+    let q6_bytes: Vec<u8> = Vec.with_capacity<u8>(4 * 210)
+    for sb in 0..4u64 {
+        for i in 0..128u64 {
+            q6_bytes.push(((sb * 128 + i) & 0xFF).to_u8())
+        }
+        for i in 0..64u64 {
+            q6_bytes.push(((sb * 64 + i) & 0xFF).to_u8())
+        }
+        for i in 0..16u64 {
+            let s: i8 = if i == 0 { -128 } else if i == 1 { 127 } else { ((sb * 16 + i).to_i32() * 4 - 120).to_i8() }
+            q6_bytes.push(s.to_u8())
+        }
+        push_f16_le(mut q6_bytes, 0.125)
+    }
+
+    // 16 Q4_0 blocks (512 elems): hits all 256 packed nibble bytes (0x00..=0xFF).
+    let q4_bytes: Vec<u8> = Vec.with_capacity<u8>(16 * 18)
+    for b in 0..16u64 {
+        push_f16_le(mut q4_bytes, 0.25)
+        for j in 0..16u64 {
+            q4_bytes.push((b * 16 + j).to_u8())
+        }
+    }
+
+    // Strictly positive activations so dot products have large magnitude and verify strict < 1e-4 rel error.
+    let x: Vec<f32> = Vec.with_capacity<f32>(cols)
+    for i in 0..cols {
+        x.push((i % 32 + 1).to_f32() * 0.1)
+    }
+    let q8 = Q8ActBuf.new(cols)
+    quantize_row_q8_0(x, mut q8)
+    let x_q8_f32 = dequant_q8_act(q8, cols)
+
+    let got_q6 = dot_row_q6_k_q8(q6_bytes, q8, cols)
+    let want_q6 = ref_dot_q6_k(q6_bytes, x_q8_f32, cols)
+    assert (got_q6.to_f64() - want_q6).abs() / want_q6.abs() < 1.0e-4
+
+    let got_q4 = dot_row_q4_0_q8(q4_bytes, q8, 512)
+    let want_q4 = ref_dot_q4_0(q4_bytes, x_q8_f32, 512)
+    assert (got_q4.to_f64() - want_q4).abs() / want_q4.abs() < 1.0e-4
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation contract (`@budget(max_heap_allocs: 0)`) for all kernels
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn run_all_quant_kernels_zero_alloc(
+    x: [f32],
+    mut q8: Q8ActBuf,
+    mut out: [f32],
+    b_f32: [u8],
+    b_f16: [u8],
+    b_bf16: [u8],
+    b_q4_0: [u8],
+    b_q8_0: [u8],
+    b_q4_k: [u8],
+    b_q6_k: [u8],
+    cols: u64,
+) -> f32 {
+    quantize_row_q8_0(x, mut q8)
+
+    dequant_row(.F32, b_f32, cols, mut out)
+    let acc = dot_f32(out, x)
+    acc += dot_row_f32(b_f32, x, cols)
+
+    dequant_row(.F16, b_f16, cols, mut out)
+    acc += dot_row_f16(b_f16, x, cols)
+
+    dequant_row(.BF16, b_bf16, cols, mut out)
+    acc += dot_row_bf16(b_bf16, x, cols)
+
+    dequant_row(.Q4_0, b_q4_0, cols, mut out)
+    acc += dot_row_q4_0_q8(b_q4_0, q8, cols)
+
+    dequant_row(.Q8_0, b_q8_0, cols, mut out)
+    acc += dot_row_q8_0_q8(b_q8_0, q8, cols)
+
+    dequant_row(.Q4_K, b_q4_k, cols, mut out)
+    acc += dot_row_q4_k_q8(b_q4_k, q8, cols)
+
+    dequant_row(.Q6_K, b_q6_k, cols, mut out)
+    acc += dot_row_q6_k_q8(b_q6_k, q8, cols)
+
+    acc += dot_row(.F32, b_f32, x, q8, cols)
+    acc += dot_row(.F16, b_f16, x, q8, cols)
+    acc += dot_row(.BF16, b_bf16, x, q8, cols)
+    acc += dot_row(.Q4_0, b_q4_0, x, q8, cols)
+    acc += dot_row(.Q8_0, b_q8_0, x, q8, cols)
+    acc += dot_row(.Q4_K, b_q4_k, x, q8, cols)
+    acc += dot_row(.Q6_K, b_q6_k, x, q8, cols)
+    acc
+}
+
+test "quantize_row_q8_0, dequant_row, and all 7 dot_row kernels perform zero heap allocations" {
+    let cols: u64 = 256
+    let t = std.tape.fresh(42)
+    let x = draw_act_vec(mut t, cols)
+    let q8 = Q8ActBuf.new(cols)
+    let out: Vec<f32> = Vec.filled<f32>(cols, 0.0)
+
+    let b_f32: Vec<u8> = []
+    let b_f16: Vec<u8> = []
+    let b_bf16: Vec<u8> = []
+    for _ in 0..cols {
+        let w = draw_f32_unit(mut t)
+        push_f32_le(mut b_f32, w)
+        push_f16_le(mut b_f16, w)
+        push_bf16_le(mut b_bf16, w)
+    }
+    let b_q4_0 = make_random_q4_0_row(mut t, cols / 32)
+    let b_q8_0 = make_random_q8_0_row(mut t, cols / 32)
+    let b_q4_k = make_random_q4_k_row(mut t, cols / 256)
+    let b_q6_k = make_random_q6_k_row(mut t, cols / 256)
+
+    let total = run_all_quant_kernels_zero_alloc(
+        x, mut q8, mut out,
+        b_f32, b_f16, b_bf16, b_q4_0, b_q8_0, b_q4_k, b_q6_k,
+        cols,
+    )
+    assert total.is_finite()
+}
+
+test "Q5_0 and Q5_K SIMD SDOT kernels match exact f64 reference across randomized blocks" {
+    verify.property(seed: 505, trials: 40) { mut t =>
+        let cols: u64 = 256
+        let x = draw_act_vec(mut t, cols)
+        let q8 = Q8ActBuf.new(cols)
+        quantize_row_q8_0(x, mut q8)
+        let x_q8_f32 = dequant_q8_act(q8, cols)
+        let out: Vec<f32> = Vec.filled<f32>(cols, 0.0)
+
+        // Random Q5_0 (8 blocks of 32 = 256 elems)
+        let b_q5_0: Vec<u8> = []
+        for _ in 0..8u64 {
+            push_u16_le(mut b_q5_0, draw_f16_scale(mut t))
+            for _ in 0..20u64 { b_q5_0.push(t.draw<u8>()) }
+        }
+        dequant_row(.Q5_0, b_q5_0, cols, mut out)
+        let got_q5_0 = dot_row(.Q5_0, b_q5_0, x, q8, cols)
+        let want_q5_0 = ref_dot_q5_0(b_q5_0, x_q8_f32, cols)
+        let abs50 = dequant_abs_sum(.Q5_0, b_q5_0, x_q8_f32, cols)
+        let deq_dot50 = dot_f32(out, x_q8_f32)
+        if !close_f64(got_q5_0, want_q5_0, 1.0e-4, abs50) { return false }
+        if !close_f64(deq_dot50, want_q5_0, 1.0e-4, abs50) { return false }
+
+        // Random Q5_K (1 super-block of 256 elems = 176 bytes)
+        let b_q5_k: Vec<u8> = []
+        push_u16_le(mut b_q5_k, draw_pos_f16_scale(mut t))
+        push_u16_le(mut b_q5_k, draw_pos_f16_scale(mut t))
+        for _ in 0..172u64 { b_q5_k.push(t.draw<u8>()) }
+        dequant_row(.Q5_K, b_q5_k, cols, mut out)
+        let got_q5_k = dot_row(.Q5_K, b_q5_k, x, q8, cols)
+        let want_q5_k = ref_dot_q5_k(b_q5_k, x_q8_f32, cols)
+        let abs5k = dequant_abs_sum(.Q5_K, b_q5_k, x_q8_f32, cols)
+        let deq_dot5k = dot_f32(out, x_q8_f32)
+        if !close_f64(got_q5_k, want_q5_k, 1.0e-4, abs5k) { return false }
+        close_f64(deq_dot5k, want_q5_k, 1.0e-4, abs5k)
+    }
+}

@@ -1,0 +1,89 @@
+/// Pre-allocated KV cache, activation scratchpad, and RoPE cos/sin tables.
+namespace llama.core
+
+/// Rounds `n` up to a non-zero multiple of 32 (`>= 32`).
+priv fn round_up_32(n: u64) -> u64 {
+    if n == 0 {
+        32
+    } else {
+        ((n + 31) / 32) * 32
+    }
+}
+
+/// Allocates a zero-initialized F16 key/value cache sized for `config`.
+pub fn KvCache.new(config: ModelConfig) -> KvCache {
+    let total = config.n_layers * config.max_seq_len * config.kv_dim
+    let zero = 0.0f32.to_f16()
+    KvCache {
+        n_layers: config.n_layers,
+        max_seq_len: config.max_seq_len,
+        kv_dim: config.kv_dim,
+        keys: Vec.filled<f16>(total, zero),
+        values: Vec.filled<f16>(total, zero),
+    }
+}
+
+/// Resets all cached keys and values to `0.0` in place without heap allocation.
+pub fn KvCache.clear(mut kv: KvCache) {
+    let zero = 0.0f32.to_f16()
+    for elem in mut kv.keys {
+        elem = zero
+    }
+    for elem in mut kv.values {
+        elem = zero
+    }
+}
+
+/// Flat element offset into `keys` / `values` for `(layer, pos)`.
+@inline
+pub fn KvCache.slot_offset(kv: KvCache, layer: u64, pos: u64) -> u64 {
+    (layer * kv.max_seq_len + pos) * kv.kv_dim
+}
+
+/// Pre-allocates all decode activation buffers and precomputes the RoPE `cos`/`sin` tables.
+pub fn ScratchState.new(config: ModelConfig, data: [u8], rope_freqs: Option<TensorSpan>) -> ScratchState {
+    let xb2_len = std.num.max(config.n_embd, config.q_dim)
+    let max_cols = round_up_32(std.num.max(config.n_embd, std.num.max(config.q_dim, config.n_ff)))
+    let q8_act = Q8ActBuf.new(max_cols)
+
+    let half = config.rope_dim / 2
+    let table_len = config.max_seq_len * half
+    let rope_cos = Vec.filled<f32>(table_len, 0.0)
+    let rope_sin = Vec.filled<f32>(table_len, 0.0)
+
+    let base = config.rope_freq_base.to_f64()
+    let rope_dim_f = config.rope_dim.to_f64()
+    for i in 0..half {
+        let exponent = (2u64 * i).to_f64() / rope_dim_f
+        let freq = 1.0 / base.pow(exponent)
+        if rope_freqs is .Some(rf) {
+            if rf.quant == .F32 && i < rf.cols && rf.offset <= data.len() && (i + 1) * 4 <= data.len() - rf.offset {
+                let factor = std.f32.from_bits(std.bytes.load_u32_le(data, rf.offset + i * 4)).to_f64()
+                freq = freq / factor
+            }
+        }
+        for pos in 0..config.max_seq_len {
+            let angle = (pos.to_f64() * freq).to_f32()
+            let (s, c) = angle.sin_cos()
+            let idx = pos * half + i
+            rope_cos[idx] = c
+            rope_sin[idx] = s
+        }
+    }
+
+    ScratchState {
+        x: Vec.filled<f32>(config.n_embd, 0.0),
+        xb: Vec.filled<f32>(config.n_embd, 0.0),
+        xb2: Vec.filled<f32>(xb2_len, 0.0),
+        q: Vec.filled<f32>(config.q_dim, 0.0),
+        k: Vec.filled<f32>(config.kv_dim, 0.0),
+        v: Vec.filled<f32>(config.kv_dim, 0.0),
+        att: Vec.filled<f32>(config.n_heads * config.max_seq_len, 0.0),
+        hb: Vec.filled<f32>(config.n_ff, 0.0),
+        hb2: Vec.filled<f32>(config.n_ff, 0.0),
+        logits: Vec.filled<f32>(config.n_vocab, 0.0),
+        q8_act: move q8_act,
+        rope_cos: move rope_cos,
+        rope_sin: move rope_sin,
+    }
+}

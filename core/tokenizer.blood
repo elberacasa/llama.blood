@@ -1,0 +1,1138 @@
+/// Pure-Blood BPE (GPT-2 / Llama-3 / Qwen-2 / SmolLM2) and SentencePiece (SPM) tokenizer,
+/// streaming UTF-8 decoder, and grammar vocabulary exporter (`caps: []`, zero `unsafe`).
+namespace llama.core
+
+priv const TOKEN_TYPE_CONTROL: i32 = 3
+priv const TOKEN_TYPE_USER_DEFINED: i32 = 4
+priv const TOKEN_TYPE_BYTE: i32 = 6
+priv const NO_NEXT: u64 = std.u64.MAX
+
+/// Tokenizer algorithm family encoded in `tokenizer.ggml.model`.
+@derive(Copy, Eq, Show)
+pub enum TokenizerKind {
+    Bpe,
+    Spm,
+}
+
+/// CSR byte-decoded vocabulary exported for `pkg/grammar` constrained decoding.
+pub struct GrammarVocabData {
+    pub offsets: Vec<u32>,
+    pub data: Vec<u8>,
+    pub stop_ids: Vec<u32>,
+    pub special_ids: Vec<u32>,
+}
+
+/// Incremental UTF-8 decoder that buffers 1..3 incomplete trailing bytes across streamed tokens
+/// and replaces malformed byte sequences with `U+FFFD` per Unicode Standard Table 3-7.
+pub struct Utf8StreamDecoder {
+    priv pending: Vec<u8>,
+}
+
+/// Loaded GGUF tokenizer supporting byte-level BPE and score-driven SentencePiece encoding,
+/// detokenization, special/stop token classification, and grammar vocabulary export.
+pub struct Tokenizer {
+    pub kind: TokenizerKind,
+    pub pre_kind: str,
+    pub vocab: Vec<str>,
+    pub scores: Vec<f32>,
+    pub token_types: Vec<i32>,
+    pub bos_id: Option<u32>,
+    pub eos_id: Option<u32>,
+    pub eot_id: Option<u32>,
+    pub add_bos: bool,
+    pub add_space_prefix: bool,
+    priv token_to_id: Map<str, u32>,
+    priv merges: Map<str, u32>,
+    priv special_tokens: Vec<(str, u32)>,
+    priv stop_set: Set<u32>,
+}
+
+// ============================================================================
+// GPT-2 Byte-Level BPE Codec
+// ============================================================================
+
+/// Maps a raw byte (`0..=255`) to its GPT-2 byte-level BPE Unicode codepoint (`U+0021..=U+0143`).
+///
+/// Printable bytes (`0x21..=0x7E`, `0xA1..=0xAC`, `0xAE..=0xFF`) map to themselves; the 68
+/// remaining bytes (`0x00..=0x20`, `0x7F..=0xA0`, `0xAD`) map in ascending order to
+/// `U+0100..=U+0143` (e.g. `' '` `0x20` -> `U+0120` `Ġ`, `'\n'` `0x0A` -> `U+010A` `Ċ`).
+@inline
+pub fn byte_to_gpt2_cp(b: u8) -> u32 {
+    let v = b.to_u32()
+    if (v >= 0x21 && v <= 0x7E) || (v >= 0xA1 && v <= 0xAC) || v >= 0xAE {
+        v
+    } else if v <= 0x20 {
+        0x0100 + v
+    } else if v <= 0xA0 {
+        0x0121 + (v - 0x7F)
+    } else {
+        // v == 0xAD
+        0x0143
+    }
+}
+
+/// Inverse of [[byte_to_gpt2_cp]]: maps a GPT-2 byte-level Unicode codepoint back to its byte.
+@inline
+pub fn gpt2_cp_to_byte(cp: u32) -> Option<u8> {
+    if (cp >= 0x21 && cp <= 0x7E) || (cp >= 0xA1 && cp <= 0xAC) || (cp >= 0xAE && cp <= 0xFF) {
+        .Some(cp.to_u8())
+    } else if cp >= 0x0100 && cp <= 0x0120 {
+        .Some((cp - 0x0100).to_u8())
+    } else if cp >= 0x0121 && cp <= 0x0142 {
+        .Some((cp - 0x0121 + 0x7F).to_u8())
+    } else if cp == 0x0143 {
+        .Some(0xAD)
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// GGUF Loader
+// ============================================================================
+
+priv fn decode_gguf_str(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(raw)
+    }
+}
+
+priv fn is_builtin_stop_text(s: str) -> bool {
+    s == "<|im_end|>"
+        || s == "<|eot_id|>"
+        || s == "<|end_of_text|>"
+        || s == "<|endoftext|>"
+        || s == "</s>"
+        || s == "<|end|>"
+}
+
+priv fn checked_token_id(opt: Option<u32>, vocab_len: u64) -> Option<u32> {
+    match opt {
+        .Some(id) => if id.to_u64() < vocab_len { .Some(id) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Loads a [[Tokenizer]] from a GGUF v2/v3 byte buffer in a single KV metadata pass.
+pub fn Tokenizer.from_gguf(data: [u8]) -> Tokenizer fails { Error } {
+    let info = gguf.inspect(data, 0)
+    if !info.is_ok() {
+        fail .InvalidGguf { status: info.status }
+    }
+
+    let model_str: str = ""
+    let pre_kind: str = ""
+    let tokens_arr: Option<gguf.ArrayInfo> = .None
+    let scores_arr: Option<gguf.ArrayInfo> = .None
+    let types_arr: Option<gguf.ArrayInfo> = .None
+    let merges_arr: Option<gguf.ArrayInfo> = .None
+    let raw_bos: Option<u32> = .None
+    let raw_eos: Option<u32> = .None
+    let raw_eot: Option<u32> = .None
+    let add_bos_opt: Option<bool> = .None
+    let add_space_opt: Option<bool> = .None
+
+    let it = gguf.KvIter.new(info)
+    while it.next(data) is .Some(entry) {
+        let .Some(k) = entry.key.slice(data) else { continue }
+        if std.bytes.eq(k, "tokenizer.ggml.model") {
+            model_str = entry.to_str(data) ?? ""
+        } else if std.bytes.eq(k, "tokenizer.ggml.pre") {
+            pre_kind = entry.to_str(data) ?? ""
+        } else if std.bytes.eq(k, "tokenizer.ggml.tokens") {
+            tokens_arr = entry.as_array_info(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.scores") {
+            scores_arr = entry.as_array_info(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.token_type") {
+            types_arr = entry.as_array_info(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.merges") {
+            merges_arr = entry.as_array_info(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.bos_token_id") {
+            raw_bos = entry.as_u32(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.eos_token_id") {
+            raw_eos = entry.as_u32(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.eot_token_id") {
+            raw_eot = entry.as_u32(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.add_bos_token") {
+            add_bos_opt = entry.as_bool(data)
+        } else if std.bytes.eq(k, "tokenizer.ggml.add_space_prefix") {
+            add_space_opt = entry.as_bool(data)
+        }
+    }
+
+    let .Some(tok_info) = tokens_arr else {
+        fail .MissingKey { key: "tokenizer.ggml.tokens" }
+    }
+    if tok_info.elem_type != .String {
+        fail .MissingKey { key: "tokenizer.ggml.tokens" }
+    }
+    if tok_info.count > 0x7FFF_FFFF {
+        fail .InvalidConfig { detail: "vocabulary size exceeds u32 index limit" }
+    }
+
+    let n_vocab = tok_info.count
+    let vocab: Vec<str> = Vec.with_capacity<str>(n_vocab)
+    let token_to_id: Map<str, u32> = Map.with_capacity<str, u32>(n_vocab)
+    let pos = tok_info.data_offset
+    for i in 0..n_vocab {
+        let .Some(sr) = gguf.read_str_span(data, pos, gguf.MAX_STR_LEN) else {
+            fail .InvalidGguf { status: .NeedMoreBytes }
+        }
+        pos = sr.next
+        let .Some(raw) = sr.span.slice(data) else {
+            fail .InvalidGguf { status: .NeedMoreBytes }
+        }
+        let s = decode_gguf_str(raw)
+        let id = i.to_u32()
+        if !token_to_id.contains_str(s) {
+            token_to_id.insert(s.clone(), id)
+        }
+        vocab.push(move s)
+    }
+
+    let scores: Vec<f32> = []
+    if scores_arr is .Some(arr) {
+        if arr.elem_type == .Float32 {
+            if arr.data_offset > data.len() || arr.count > (data.len() - arr.data_offset) / 4 {
+                fail .InvalidGguf { status: .NeedMoreBytes }
+            }
+            scores = Vec.with_capacity<f32>(arr.count)
+            for i in 0..arr.count {
+                let bits = std.bytes.load_u32_le(data, arr.data_offset + i * 4)
+                scores.push(std.f32.from_bits(bits))
+            }
+        }
+    }
+
+    let token_types: Vec<i32> = []
+    if types_arr is .Some(arr) {
+        if arr.elem_type == .Int32 || arr.elem_type == .Uint32 {
+            if arr.data_offset > data.len() || arr.count > (data.len() - arr.data_offset) / 4 {
+                fail .InvalidGguf { status: .NeedMoreBytes }
+            }
+            token_types = Vec.with_capacity<i32>(arr.count)
+            for i in 0..arr.count {
+                token_types.push(std.bytes.load_i32_le(data, arr.data_offset + i * 4))
+            }
+        }
+    }
+
+    let merges: Map<str, u32> = Map.new()
+    let has_merges = false
+    if merges_arr is .Some(arr) {
+        if arr.elem_type == .String {
+            has_merges = arr.count > 0
+            merges = Map.with_capacity<str, u32>(arr.count)
+            let mpos = arr.data_offset
+            for i in 0..arr.count {
+                let .Some(sr) = gguf.read_str_span(data, mpos, gguf.MAX_STR_LEN) else {
+                    fail .InvalidGguf { status: .NeedMoreBytes }
+                }
+                mpos = sr.next
+                let .Some(raw) = sr.span.slice(data) else {
+                    fail .InvalidGguf { status: .NeedMoreBytes }
+                }
+                let rule = decode_gguf_str(raw)
+                if !merges.contains_str(rule) {
+                    merges.insert(move rule, i.to_u32())
+                }
+            }
+        }
+    }
+
+    let kind: TokenizerKind = if model_str == "gpt2" || model_str == "bpe" {
+        .Bpe
+    } else if model_str == "llama" || model_str == "spm" {
+        .Spm
+    } else if has_merges {
+        .Bpe
+    } else {
+        .Spm
+    }
+
+    let bos_id = checked_token_id(raw_bos, n_vocab)
+    let eos_id = checked_token_id(raw_eos, n_vocab)
+    let eot_id = checked_token_id(raw_eot, n_vocab)
+    let default_spm = kind == .Spm
+    let add_bos = add_bos_opt ?? default_spm
+    let add_space_prefix = add_space_opt ?? default_spm
+
+    let stop_set: Set<u32> = Set.new()
+    if eos_id is .Some(id) {
+        let _ = stop_set.insert(id)
+    }
+    if eot_id is .Some(id) {
+        let _ = stop_set.insert(id)
+    }
+
+    for i in 0..n_vocab {
+        let .Some(piece) = vocab.get_view(i) else { continue }
+        if is_builtin_stop_text(piece) {
+            let id = i.to_u32()
+            let _ = stop_set.insert(id)
+            if (piece == "<|eot_id|>" || piece == "<|im_end|>") && eot_id.is_none() {
+                eot_id = .Some(id)
+            }
+        }
+    }
+
+    let special_tokens: Vec<(str, u32)> = []
+    for i in 0..n_vocab {
+        let .Some(piece) = vocab.get_view(i) else { continue }
+        if piece.is_empty() {
+            continue
+        }
+        let id = i.to_u32()
+        let is_sp = if i < token_types.len() {
+            let ty = token_types[i]
+            ty == TOKEN_TYPE_CONTROL || ty == TOKEN_TYPE_USER_DEFINED || stop_set.contains(id)
+        } else {
+            let is_bos = match bos_id {
+                .Some(b) => b == id,
+                .None => false,
+            }
+            stop_set.contains(id) || is_bos
+        }
+        if is_sp {
+            special_tokens.push((piece.to_owned(), id))
+        }
+    }
+    special_tokens.sort_by { a, b => b.0.len().cmp(a.0.len()).then(a.1.cmp(b.1)) }
+
+    Tokenizer {
+        kind,
+        pre_kind: move pre_kind,
+        vocab: move vocab,
+        scores: move scores,
+        token_types: move token_types,
+        bos_id,
+        eos_id,
+        eot_id,
+        add_bos,
+        add_space_prefix,
+        token_to_id: move token_to_id,
+        merges: move merges,
+        special_tokens: move special_tokens,
+        stop_set: move stop_set,
+    }
+}
+
+// ============================================================================
+// Metadata Queries
+// ============================================================================
+
+/// Returns the number of tokens in the vocabulary.
+@inline
+pub fn Tokenizer.vocab_size(tok: Tokenizer) -> u64 {
+    tok.vocab.len()
+}
+
+/// Returns true if `id` is an end-of-generation / end-of-turn stop token.
+@inline
+pub fn Tokenizer.is_stop_token(tok: Tokenizer, id: u32) -> bool {
+    tok.stop_set.contains(id)
+}
+
+/// Returns true if `id` is a Control (3) or UserDefined (4) token, or in `stop_set`
+/// (and `bos_id` when `token_types` metadata is absent).
+@inline
+pub fn Tokenizer.is_special_token(tok: Tokenizer, id: u32) -> bool {
+    if tok.stop_set.contains(id) {
+        return true
+    }
+    let idx = id.to_u64()
+    if idx < tok.token_types.len() {
+        let ty = tok.token_types[idx]
+        return ty == TOKEN_TYPE_CONTROL || ty == TOKEN_TYPE_USER_DEFINED
+    }
+    match tok.bos_id {
+        .Some(b) => b == id,
+        .None => false,
+    }
+}
+
+// ============================================================================
+// Unicode Classification & BPE Pre-Tokenizer
+// ============================================================================
+
+@inline
+priv fn is_nl_cp(c: u32) -> bool {
+    c == 0x0A || c == 0x0D
+}
+
+@inline
+priv fn is_space_cp(c: u32) -> bool {
+    if c <= 0x20 {
+        return c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D
+    }
+    if c < 0x80 {
+        return false
+    }
+    c == 0x85
+        || c == 0xA0
+        || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028
+        || c == 0x2029
+        || c == 0x202F
+        || c == 0x205F
+        || c == 0x3000
+}
+
+@inline
+priv fn is_digit_cp(c: u32) -> bool {
+    if c < 0x80 {
+        return c >= 0x30 && c <= 0x39
+    }
+    (c >= 0xFF10 && c <= 0xFF19)
+        || (c >= 0x0660 && c <= 0x0669)
+        || (c >= 0x06F0 && c <= 0x06F9)
+        || (c >= 0x0966 && c <= 0x096F)
+}
+
+@inline
+priv fn is_letter_cp(c: u32) -> bool {
+    if c < 0x80 {
+        return (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    }
+    if c <= 0xFF {
+        return c >= 0xC0 && c != 0xD7 && c != 0xF7
+    }
+    if c <= 0x02AF {
+        return true
+    }
+    if c >= 0x0370 && c <= 0x1FFF {
+        return !is_digit_cp(c) && c != 0x1680
+    }
+    (c >= 0x3040 && c <= 0x30FF)
+        || (c >= 0x3400 && c <= 0x9FFF)
+        || (c >= 0xAC00 && c <= 0xD7AF)
+        || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0xFF21 && c <= 0xFF3A)
+        || (c >= 0xFF41 && c <= 0xFF5A)
+        || (c >= 0xFF66 && c <= 0xFFDC)
+        || (c >= 0x20000 && c <= 0x2FFFF)
+}
+
+@inline
+priv fn is_qwen_pre(pre_kind: str) -> bool {
+    pre_kind.contains("qwen") || pre_kind.contains("Qwen") || pre_kind.contains("QWEN")
+}
+
+/// Computes the exclusive end byte offset of the next Llama-3 / Qwen-2 / GPT-2 pre-tokenizer
+/// chunk starting at `pos` inside `text` (`pos < text.len()`).
+priv fn next_bpe_chunk_end(text: str, pos: u64, single_digit: bool) -> u64 {
+    let n = text.len()
+    let b0 = text.byte(pos)
+
+    // 1. English contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if b0 == '\'' && pos + 1 < n {
+        let c1 = std.text.ascii_lower(text.byte(pos + 1))
+        if pos + 2 < n {
+            let c2 = std.text.ascii_lower(text.byte(pos + 2))
+            if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+                return pos + 3
+            }
+        }
+        if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+            return pos + 2
+        }
+    }
+
+    let d0 = std.text.decode_char(text, pos)
+    let c0: u32 = d0.c
+    let after0 = pos + d0.len
+
+    // 2. Optional non-alnum/non-newline prefix + letters: [^\r\n\p{L}\p{N}]?\p{L}+
+    if is_letter_cp(c0) {
+        let end = after0
+        while end < n {
+            let d = std.text.decode_char(text, end)
+            if !is_letter_cp(d.c) {
+                break
+            }
+            end += d.len
+        }
+        return end
+    }
+    if !is_nl_cp(c0) && !is_digit_cp(c0) && after0 < n {
+        let d1 = std.text.decode_char(text, after0)
+        if is_letter_cp(d1.c) {
+            let end = after0 + d1.len
+            while end < n {
+                let d = std.text.decode_char(text, end)
+                if !is_letter_cp(d.c) {
+                    break
+                }
+                end += d.len
+            }
+            return end
+        }
+    }
+
+    // 3. Digits: \p{N}{1,3} (Llama 3) or \p{N} (Qwen 2)
+    if is_digit_cp(c0) {
+        let max_digits: u64 = if single_digit { 1 } else { 3 }
+        let end = after0
+        let count: u64 = 1
+        while count < max_digits && end < n {
+            let d = std.text.decode_char(text, end)
+            if !is_digit_cp(d.c) {
+                break
+            }
+            end += d.len
+            count += 1
+        }
+        return end
+    }
+
+    // 4. Optional space + punctuation/symbols + trailing CR/LF:  ?[^\s\p{L}\p{N}]+[\r\n]*
+    let punct_start: Option<u64> = if c0 == 0x20 && after0 < n {
+        let d1 = std.text.decode_char(text, after0)
+        let c1: u32 = d1.c
+        if !is_space_cp(c1) && !is_letter_cp(c1) && !is_digit_cp(c1) {
+            .Some(after0 + d1.len)
+        } else {
+            .None
+        }
+    } else if !is_space_cp(c0) && !is_letter_cp(c0) && !is_digit_cp(c0) {
+        .Some(after0)
+    } else {
+        .None
+    }
+    if punct_start is .Some(start_after_first) {
+        let end = start_after_first
+        while end < n {
+            let d = std.text.decode_char(text, end)
+            let cc: u32 = d.c
+            if is_space_cp(cc) || is_letter_cp(cc) || is_digit_cp(cc) {
+                break
+            }
+            end += d.len
+        }
+        while end < n {
+            let b = text.byte(end)
+            if b != '\r' && b != '\n' {
+                break
+            }
+            end += 1
+        }
+        return end
+    }
+
+    // 5..7. Whitespace / newline runs: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if is_space_cp(c0) {
+        let ws_end = pos
+        let last_nl_end = pos
+        let prev_ws_start = pos
+        while ws_end < n {
+            let d = std.text.decode_char(text, ws_end)
+            let cc: u32 = d.c
+            if !is_space_cp(cc) {
+                break
+            }
+            prev_ws_start = ws_end
+            ws_end += d.len
+            if is_nl_cp(cc) {
+                last_nl_end = ws_end
+            }
+        }
+        if last_nl_end > pos {
+            return last_nl_end
+        }
+        if ws_end < n && prev_ws_start > pos {
+            return prev_ws_start
+        }
+        return ws_end
+    }
+
+    after0
+}
+
+// ============================================================================
+// Encoding (BPE + SPM)
+// ============================================================================
+
+priv fn format_spm_byte_token(b: u8, mut out: std.bytes.Bytes) {
+    let hex: [u8] = "0123456789ABCDEF"
+    out.clear()
+    out.push_bytes("<0x")
+    out.push_byte(hex[(b >> 4).to_u64()])
+    out.push_byte(hex[(b & 0x0F).to_u64()])
+    out.push_byte('>')
+}
+
+priv fn emit_bpe_fallback(tok: Tokenizer, sym: str, mut scratch: std.bytes.Bytes, mut out: Vec<u32>) {
+    for c: u32 in sym.chars() {
+        let s = std.text.from_scalar(c)
+        if tok.token_to_id.lookup_str(s) is .Some(id) {
+            out.push(id)
+        } else if gpt2_cp_to_byte(c) is .Some(b) {
+            format_spm_byte_token(b, mut scratch)
+            if tok.token_to_id.lookup_bytes(scratch.view_of()) is .Some(bid) {
+                out.push(bid)
+            }
+        }
+    }
+}
+
+priv fn encode_bpe_chunk(
+    tok: Tokenizer,
+    chunk: str,
+    mut scratch: std.bytes.Bytes,
+    mut out: Vec<u32>,
+) {
+    let n_bytes = chunk.len()
+    if n_bytes == 0 {
+        return
+    }
+    let syms: Vec<str> = Vec.with_capacity<str>(n_bytes)
+    let next: Vec<u64> = Vec.with_capacity<u64>(n_bytes)
+    let cb: [u8] = chunk
+    for i in 0..n_bytes {
+        syms.push(std.text.from_scalar(byte_to_gpt2_cp(cb[i])))
+        next.push(if i + 1 < n_bytes { i + 1 } else { NO_NEXT })
+    }
+
+    if n_bytes > 1 && !tok.merges.is_empty() {
+        loop () {
+            let best_rank: u32 = std.u32.MAX
+            let best_i: u64 = NO_NEXT
+            let best_j: u64 = NO_NEXT
+            let i: u64 = 0
+            while i != NO_NEXT {
+                let j = next[i]
+                if j == NO_NEXT {
+                    break
+                }
+                scratch.clear()
+                if syms.get_view(i) is .Some(si) {
+                    scratch.push_str(si)
+                }
+                scratch.push_byte(' ')
+                if syms.get_view(j) is .Some(sj) {
+                    scratch.push_str(sj)
+                }
+                if tok.merges.lookup_bytes(scratch.view_of()) is .Some(rank) {
+                    if rank < best_rank {
+                        best_rank = rank
+                        best_i = i
+                        best_j = j
+                    }
+                }
+                i = j
+            }
+            if best_i == NO_NEXT {
+                break
+            }
+            let lhs = syms.take(best_i) ?? ""
+            let rhs = syms.take(best_j) ?? ""
+            lhs.push(rhs)
+            let _ = syms.replace(best_i, move lhs) ?? ""
+            next[best_i] = next[best_j]
+        }
+    }
+
+    let i: u64 = 0
+    while i != NO_NEXT {
+        if syms.get_view(i) is .Some(s) {
+            if tok.token_to_id.lookup_str(s) is .Some(id) {
+                out.push(id)
+            } else {
+                emit_bpe_fallback(tok, s, mut scratch, mut out)
+            }
+        }
+        i = next[i]
+    }
+}
+
+priv fn encode_bpe_segment(tok: Tokenizer, seg: str, mut scratch: std.bytes.Bytes, mut out: Vec<u32>) {
+    let single_digit = is_qwen_pre(tok.pre_kind)
+    let n = seg.len()
+    let pos: u64 = 0
+    while pos < n {
+        let end = next_bpe_chunk_end(seg, pos, single_digit)
+        encode_bpe_chunk(tok, seg[pos..end], mut scratch, mut out)
+        pos = end
+    }
+}
+
+priv fn encode_spm_segment(
+    tok: Tokenizer,
+    seg: str,
+    allow_space_prefix: bool,
+    mut scratch: std.bytes.Bytes,
+    mut out: Vec<u32>,
+) {
+    if seg.is_empty() {
+        return
+    }
+    let norm = std.text.with_capacity(seg.len() + 6)
+    if tok.add_space_prefix && allow_space_prefix {
+        norm.push("▁")
+    }
+    for c: u32 in seg.chars() {
+        if c == 0x20 {
+            norm.push("▁")
+        } else {
+            std.text.push_scalar(mut norm, c)
+        }
+    }
+
+    let syms: Vec<str> = []
+    let at: u64 = 0
+    let n = norm.len()
+    while at < n {
+        let d = std.text.decode_char(norm, at)
+        syms.push(std.text.from_scalar(d.c))
+        at += d.len
+    }
+    let n_syms = syms.len()
+    if n_syms == 0 {
+        return
+    }
+
+    let next: Vec<u64> = Vec.with_capacity<u64>(n_syms)
+    for i in 0..n_syms {
+        next.push(if i + 1 < n_syms { i + 1 } else { NO_NEXT })
+    }
+
+    if n_syms > 1 {
+        loop () {
+            let found = false
+            let best_score: f32 = 0.0
+            let best_i: u64 = NO_NEXT
+            let best_j: u64 = NO_NEXT
+            let i: u64 = 0
+            while i != NO_NEXT {
+                let j = next[i]
+                if j == NO_NEXT {
+                    break
+                }
+                scratch.clear()
+                if syms.get_view(i) is .Some(si) {
+                    scratch.push_str(si)
+                }
+                if syms.get_view(j) is .Some(sj) {
+                    scratch.push_str(sj)
+                }
+                if tok.token_to_id.lookup_bytes(scratch.view_of()) is .Some(id) {
+                    let idx = id.to_u64()
+                    let sc: f32 = if idx < tok.scores.len() { tok.scores[idx] } else { 0.0 }
+                    if !found || sc > best_score {
+                        found = true
+                        best_score = sc
+                        best_i = i
+                        best_j = j
+                    }
+                }
+                i = j
+            }
+            if !found {
+                break
+            }
+            let lhs = syms.take(best_i) ?? ""
+            let rhs = syms.take(best_j) ?? ""
+            lhs.push(rhs)
+            let _ = syms.replace(best_i, move lhs) ?? ""
+            next[best_i] = next[best_j]
+        }
+    }
+
+    let i: u64 = 0
+    while i != NO_NEXT {
+        if syms.get_view(i) is .Some(s) {
+            if tok.token_to_id.lookup_str(s) is .Some(id) {
+                out.push(id)
+            } else {
+                let sb: [u8] = s
+                for k in 0..sb.len() {
+                    format_spm_byte_token(sb[k], mut scratch)
+                    if tok.token_to_id.lookup_bytes(scratch.view_of()) is .Some(bid) {
+                        out.push(bid)
+                    }
+                }
+            }
+        }
+        i = next[i]
+    }
+}
+
+priv fn encode_plain_segment(
+    tok: Tokenizer,
+    seg: str,
+    allow_space_prefix: bool,
+    mut scratch: std.bytes.Bytes,
+    mut out: Vec<u32>,
+) {
+    if seg.is_empty() {
+        return
+    }
+    match tok.kind {
+        .Bpe => encode_bpe_segment(tok, seg, mut scratch, mut out),
+        .Spm => encode_spm_segment(tok, seg, allow_space_prefix, mut scratch, mut out),
+    }
+}
+
+/// Options controlling BOS prepending and special-token recognition during [[Tokenizer.encode]].
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    pub add_bos: bool = false,
+    pub parse_special: bool = true,
+}
+
+/// Encodes `text` into vocabulary token IDs.
+///
+/// Prepends `bos_id` when `options.add_bos` is true and `tok.bos_id` is `Some`. When
+/// `options.parse_special` is true, greedy longest-first matching recognizes Control/UserDefined
+/// special tokens verbatim.
+pub fn Tokenizer.encode(tok: Tokenizer, text: str, options: EncodeOptions) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(text.len() / 3 + 4)
+    if options.add_bos {
+        if tok.bos_id is .Some(b) {
+            out.push(b)
+        }
+    }
+    if text.is_empty() {
+        return out
+    }
+
+    let scratch = std.bytes.Bytes.with_capacity(64)
+    if !options.parse_special || tok.special_tokens.is_empty() {
+        encode_plain_segment(tok, text, true, mut scratch, mut out)
+        return out
+    }
+
+    let first_mask: [u64; 4] = [0, 0, 0, 0]
+    for k in 0..tok.special_tokens.len() {
+        if tok.special_tokens.get_view(k) is .Some(sp) {
+            let b = sp.0.byte(0)
+            let wi = (b >> 6).to_u64()
+            let bit: u64 = 1 << (b & 63).to_u64()
+            first_mask[wi] = first_mask[wi] | bit
+        }
+    }
+
+    let n = text.len()
+    let pos: u64 = 0
+    let plain_start: u64 = 0
+    let after_special = false
+    while pos < n {
+        let b = text.byte(pos)
+        let wi = (b >> 6).to_u64()
+        let bit: u64 = 1 << (b & 63).to_u64()
+        let matched_len: u64 = 0
+        let matched_id: u32 = 0
+        if (first_mask[wi] & bit) != 0 {
+            for k in 0..tok.special_tokens.len() {
+                if tok.special_tokens.get_view(k) is .Some(sp) {
+                    if text.matches_at(pos, sp.0) {
+                        matched_len = sp.0.len()
+                        matched_id = sp.1
+                        break
+                    }
+                }
+            }
+        }
+        if matched_len > 0 {
+            if pos > plain_start {
+                encode_plain_segment(tok, text[plain_start..pos], !after_special, mut scratch, mut out)
+            }
+            out.push(matched_id)
+            pos += matched_len
+            plain_start = pos
+            after_special = true
+        } else {
+            let step = std.text.scalar_len(b)
+            pos = if pos + step <= n { pos + step } else { n }
+        }
+    }
+    if plain_start < n {
+        encode_plain_segment(tok, text[plain_start..n], !after_special, mut scratch, mut out)
+    }
+    out
+}
+
+// ============================================================================
+// Decoding + Streaming UTF-8 + Grammar Vocab Export
+// ============================================================================
+
+@inline
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_spm_byte_token(piece: str) -> Option<u8> {
+    if piece.len() != 6 {
+        return .None
+    }
+    let bs: [u8] = piece
+    if bs[0] != '<' || bs[1] != '0' || bs[2] != 'x' || bs[5] != '>' {
+        return .None
+    }
+    let .Some(hi) = hex_val(bs[3]) else { return .None }
+    let .Some(lo) = hex_val(bs[4]) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+/// Appends the raw decoded output bytes of token `id` to `out`.
+pub fn Tokenizer.decode_token_bytes(
+    tok: Tokenizer,
+    id: u32,
+    skip_special: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let idx = id.to_u64()
+    let .Some(piece) = tok.vocab.get_view(idx) else { return }
+    let is_sp = tok.is_special_token(id)
+    if skip_special && is_sp {
+        return
+    }
+    if is_sp {
+        out.push_str(piece)
+        return
+    }
+    match tok.kind {
+        .Bpe => {
+            for c: u32 in piece.chars() {
+                if gpt2_cp_to_byte(c) is .Some(b) {
+                    out.push_byte(b)
+                } else {
+                    let _ = out.push_scalar(c)
+                }
+            }
+        },
+        .Spm => {
+            let is_byte_ty = idx < tok.token_types.len() && tok.token_types[idx] == TOKEN_TYPE_BYTE
+            if is_byte_ty || tok.token_types.is_empty() {
+                if parse_spm_byte_token(piece) is .Some(b) {
+                    out.push_byte(b)
+                    return
+                }
+            }
+            let bs: [u8] = piece
+            let n = bs.len()
+            let i: u64 = 0
+            while i < n {
+                if i + 2 < n && bs[i] == 0xE2 && bs[i + 1] == 0x96 && bs[i + 2] == 0x81 {
+                    out.push_byte(' ')
+                    i += 3
+                } else {
+                    out.push_byte(bs[i])
+                    i += 1
+                }
+            }
+        },
+    }
+}
+
+/// Decodes a sequence of token IDs back into a UTF-8 `str` (lossy on malformed byte sequences).
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [u32], skip_special: bool) -> str {
+    let buf = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    let first_emitted = false
+    let strip_leading_space = false
+
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let before = buf.len()
+        tok.decode_token_bytes(id, skip_special, mut buf)
+        if !first_emitted && buf.len() > before {
+            first_emitted = true
+            if tok.kind == .Spm && tok.add_space_prefix && !tok.is_special_token(id) {
+                if tok.vocab.get_view(id.to_u64()) is .Some(piece) {
+                    if piece.starts_with("▁") {
+                        strip_leading_space = true
+                    }
+                }
+            }
+        }
+    }
+
+    let raw = buf.view_of()
+    let slice = if strip_leading_space && raw.len() > 0 && raw[0] == ' ' {
+        raw[1..raw.len()]
+    } else {
+        raw
+    }
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(slice)
+    }
+}
+
+/// Creates an empty incremental UTF-8 stream decoder.
+pub fn Utf8StreamDecoder.new() -> Utf8StreamDecoder {
+    Utf8StreamDecoder { pending: [] }
+}
+
+priv fn push_replacement(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEF)
+    out.push_byte(0xBF)
+    out.push_byte(0xBD)
+}
+
+/// Feeds decoded token bytes into `d`, returning the complete valid UTF-8 text emitted so far.
+///
+/// Buffers 1..3 incomplete trailing bytes until subsequent pushes complete the scalar, and
+/// replaces truly invalid byte sequences with `U+FFFD`.
+pub fn Utf8StreamDecoder.push_bytes(mut d: Utf8StreamDecoder, bytes: [u8]) -> str {
+    if bytes.is_empty() {
+        return ""
+    }
+    if d.pending.is_empty() && std.bytes.is_valid_utf8(bytes) {
+        return std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => std.text.from_utf8_lossy(bytes)
+        }
+    }
+
+    d.pending.reserve(bytes.len())
+    for k in 0..bytes.len() {
+        d.pending.push(bytes[k])
+    }
+    let n = d.pending.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b0 = d.pending[i]
+        if b0 < 0x80 {
+            out.push_byte(b0)
+            i += 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n {
+                break
+            }
+            let b1 = d.pending[i + 1]
+            if b1 >= 0x80 && b1 <= 0xBF {
+                out.push_byte(b0)
+                out.push_byte(b1)
+                i += 2
+            } else {
+                push_replacement(mut out)
+                i += 1
+            }
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 1 >= n {
+                break
+            }
+            let lo1: u8 = if b0 == 0xE0 { 0xA0 } else { 0x80 }
+            let hi1: u8 = if b0 == 0xED { 0x9F } else { 0xBF }
+            let b1 = d.pending[i + 1]
+            if b1 < lo1 || b1 > hi1 {
+                push_replacement(mut out)
+                i += 1
+            } else if i + 2 >= n {
+                break
+            } else {
+                let b2 = d.pending[i + 2]
+                if b2 >= 0x80 && b2 <= 0xBF {
+                    out.push_byte(b0)
+                    out.push_byte(b1)
+                    out.push_byte(b2)
+                    i += 3
+                } else {
+                    push_replacement(mut out)
+                    i += 2
+                }
+            }
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 1 >= n {
+                break
+            }
+            let lo1: u8 = if b0 == 0xF0 { 0x90 } else { 0x80 }
+            let hi1: u8 = if b0 == 0xF4 { 0x8F } else { 0xBF }
+            let b1 = d.pending[i + 1]
+            if b1 < lo1 || b1 > hi1 {
+                push_replacement(mut out)
+                i += 1
+            } else if i + 2 >= n {
+                break
+            } else {
+                let b2 = d.pending[i + 2]
+                if b2 < 0x80 || b2 > 0xBF {
+                    push_replacement(mut out)
+                    i += 2
+                } else if i + 3 >= n {
+                    break
+                } else {
+                    let b3 = d.pending[i + 3]
+                    if b3 >= 0x80 && b3 <= 0xBF {
+                        out.push_byte(b0)
+                        out.push_byte(b1)
+                        out.push_byte(b2)
+                        out.push_byte(b3)
+                        i += 4
+                    } else {
+                        push_replacement(mut out)
+                        i += 3
+                    }
+                }
+            }
+        } else {
+            push_replacement(mut out)
+            i += 1
+        }
+    }
+
+    let rem = n - i
+    for k in 0..rem {
+        d.pending[k] = d.pending[i + k]
+    }
+    d.pending.truncate(rem)
+
+    std.text.from_utf8_slice(out.view_of()) catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(out.view_of())
+    }
+}
+
+/// Flushes any buffered incomplete trailing UTF-8 bytes at end-of-stream as `U+FFFD`.
+pub fn Utf8StreamDecoder.flush(mut d: Utf8StreamDecoder) -> str {
+    if d.pending.is_empty() {
+        return ""
+    }
+    let text = std.text.from_utf8_lossy(d.pending.view_of())
+    d.pending.clear()
+    text
+}
+
+/// Discards any buffered incomplete trailing bytes without emitting output.
+pub fn Utf8StreamDecoder.clear(mut d: Utf8StreamDecoder) {
+    d.pending.clear()
+}
+
+/// Exports the vocabulary in CSR byte form (`offsets`, `data`, `stop_ids`, `special_ids`) for
+/// constrained decoding with `pkg/grammar`.
+pub fn Tokenizer.build_grammar_vocab(tok: Tokenizer) -> GrammarVocabData {
+    let n = tok.vocab.len()
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(n + 1)
+    let data_buf = std.bytes.Bytes.with_capacity(n * 6)
+    let stop_ids: Vec<u32> = []
+    let special_ids: Vec<u32> = []
+
+    offsets.push(0)
+    for i in 0..n {
+        let id = i.to_u32()
+        if tok.is_stop_token(id) {
+            stop_ids.push(id)
+        }
+        if tok.is_special_token(id) {
+            special_ids.push(id)
+        } else {
+            tok.decode_token_bytes(id, true, mut data_buf)
+        }
+        offsets.push(data_buf.len().to_u32())
+    }
+
+    GrammarVocabData {
+        offsets: move offsets,
+        data: std.bytes.Bytes.into_vec(move data_buf),
+        stop_ids: move stop_ids,
+        special_ids: move special_ids,
+    }
+}

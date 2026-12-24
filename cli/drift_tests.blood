@@ -1,0 +1,166 @@
+/// Executable repository invariants enforced inside `blood test`.
+///
+/// Prevents documentation drift, capability creep, dead grime (`TODO`/`dbg(`/`std.Unsafe`),
+/// missing SIMD kernel oracle triplets, and transformer bloat — rules live in code, not prose.
+namespace llama.cli
+
+priv const MAX_AGENTS_BYTES: u64 = 6144
+priv const MAX_TRANSFORMER_LINES: u64 = 200
+
+priv fn is_test_blood_file(name: str) -> bool {
+    name.ends_with("_tests.blood") || name.ends_with("_spec.blood") || name == "tests.blood"
+}
+
+priv fn is_source_blood_file(name: str) -> bool {
+    name.ends_with(".blood") && name != "package.blood" && !is_test_blood_file(name)
+}
+
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let n: u64 = 1
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if b[i] == '\n' { n += 1 }
+    }
+    if b[b.len() - 1] == '\n' { n - 1 } else { n }
+}
+
+priv fn list_package_sources(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let out: Vec<str> = []
+    for e in entries {
+        if is_source_blood_file(e.name) {
+            out.push("$dir/${e.name}")
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Checks every relative markdown link `[label](target)` in `md` resolves on disk.
+priv fn assert_markdown_links_exist(md: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let b: [u8] = md
+    let n = b.len()
+    let i: u64 = 0
+    while i + 2 < n {
+        if b[i] == ']' && b[i + 1] == '(' {
+            let start = i + 2
+            let j = start
+            while j < n && b[j] != ')' && b[j] != '\n' { j += 1 }
+            if j < n && b[j] == ')' {
+                let target = md[start..j]
+                let skip = target.is_empty()
+                    || target.starts_with("http://")
+                    || target.starts_with("https://")
+                    || target.starts_with("#")
+                    || target.starts_with("mailto:")
+                if !skip {
+                    // Strip optional `#fragment` anchor before checking path existence.
+                    let clean_end = target.find("#") catch { std.NotFound {} => target.len() }
+                    let rel = target[0..clean_end]
+                    if !rel.is_empty() {
+                        assert std.sys.Fs.exists(rel)?
+                    }
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn contains_file_line_ref(md: str) -> bool {
+    let b: [u8] = md
+    let n = b.len()
+    let i: u64 = 0
+    while i + 7 < n {
+        if std.bytes.eq(b[i..i + 7], b".blood:") {
+            let c = b[i + 7]
+            if c >= '0' && c <= '9' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn uses_simd_code(src: str) -> bool {
+    for line in src.lines() {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("//") && trimmed.contains("std.simd.") {
+            return true
+        }
+    }
+    false
+}
+
+test "AGENTS.md stays terse, link-valid, and free of file:line rot" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("AGENTS.md")?
+        assert text.len() <= MAX_AGENTS_BYTES
+        assert text.contains("Status: normative")
+        assert !contains_file_line_ref(text)
+        assert_markdown_links_exist(text)?
+    }
+}
+
+test "README.md links exist and every source .blood module is documented" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("README.md")?
+        assert_markdown_links_exist(readme)?
+
+        let dirs: [str; 3] = ["core", "cli", "wasm"]
+        for dir in dirs {
+            let files = list_package_sources(dir)?
+            for rel in files {
+                assert readme.contains("($rel)")
+            }
+        }
+    }
+}
+
+test "core and wasm preserve zero-capability and zero-FFI boundaries" {
+    provide { std.sys.Host } {
+        let core_pkg = std.sys.Fs.read_text("core/package.blood")?
+        assert core_pkg.contains("caps: []")
+        assert !core_pkg.contains("allow_ffi")
+        assert !core_pkg.contains("allow_callbacks")
+        assert !core_pkg.contains("ffi:")
+
+        let wasm_pkg = std.sys.Fs.read_text("wasm/package.blood")?
+        assert wasm_pkg.contains("caps: []")
+    }
+}
+
+test "production code has zero unsafe, dbg, grime markers, and valid SIMD kernel headers" {
+    provide { std.sys.Host } {
+        let m_todo = "TO"
+        m_todo.push("DO:")
+        let m_fixme = "FIX"
+        m_fixme.push("ME")
+        let m_hack = "HA"
+        m_hack.push("CK:")
+
+        let dirs: [str; 3] = ["core", "cli", "wasm"]
+        for dir in dirs {
+            let files = list_package_sources(dir)?
+            for rel in files {
+                let src = std.sys.Fs.read_text(rel)?
+                assert !src.contains("std.Unsafe")
+                assert !src.contains("dbg(")
+                assert !src.contains(m_todo)
+                assert !src.contains(m_fixme)
+                assert !src.contains(m_hack)
+                if dir == "core" && uses_simd_code(src) {
+                    assert src.starts_with("// Kernel:")
+                    assert src.contains("\n// Reference:")
+                    assert src.contains("\n// Test:")
+                }
+            }
+        }
+
+        // Keep the core transformer forward pass Karpathy-grade readable.
+        let tx = std.sys.Fs.read_text("core/transformer.blood")?
+        assert count_lines(tx) <= MAX_TRANSFORMER_LINES
+    }
+}

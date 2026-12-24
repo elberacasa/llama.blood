@@ -1,0 +1,5 @@
+namespace llama.core
+
+test "core version smoke" {
+    assert VERSION == "0.1.0"
+}

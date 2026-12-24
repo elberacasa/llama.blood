@@ -1,0 +1,285 @@
+/// Freestanding WebAssembly C ABI exports for `llama.blood` (`caps: []`, zero `unsafe`, zero host imports).
+namespace llama.wasm
+
+/// Stop code returned by [[ll_step]] when the model emits an EOS/EOT stop token.
+priv const STOP_EOS: i32 = -1i32
+
+/// Stop code returned by [[ll_step]] when an active grammar reaches a terminal state.
+priv const STOP_GRAMMAR: i32 = -2i32
+
+/// Stop/error code returned when the KV cache reaches `max_seq_len`.
+priv const STOP_CONTEXT_FULL: i32 = -3i32
+
+/// Error code returned when a session handle is null, stale, busy, or invalid.
+priv const ERR_HANDLE: i32 = -4i32
+
+/// Error code returned when a caller-provided output buffer is too small.
+priv const ERR_BUF_TOO_SMALL: i32 = -5i32
+
+/// Error code returned for malformed UTF-8 or unsupported enum arguments.
+priv const ERR_ARG: i32 = -6i32
+
+/// Error code returned when constrained grammar compilation or transition fails.
+priv const ERR_GRAMMAR: i32 = -7i32
+
+/// Error code returned for general GGUF loading or inference failures.
+priv const ERR_ENGINE: i32 = -8i32
+
+/// Magic anchor constant returned by [[root]] to preserve all `ll_*` exports in cdylib builds.
+priv const ROOT_MAGIC: u32 = 0x4c4c_414du32
+
+/// Owned GGUF weight buffer and live inference session stored in Blood's `std.hot` box table.
+priv struct WasmSession {
+    gguf_data: Vec<u8>,
+    session: llama.core.Session,
+    pending_stop: Option<llama.core.StopReason>,
+}
+
+/// Maps a [[llama.core.StopReason]] to its negative C-ABI stop code (`-1`, `-2`, `-3`).
+@inline
+priv fn stop_code(reason: llama.core.StopReason) -> i32 {
+    match reason {
+        .Eos => STOP_EOS,
+        .GrammarTerminated => STOP_GRAMMAR,
+        .ContextFull => STOP_CONTEXT_FULL,
+    }
+}
+
+/// Maps a [[llama.core.Error]] to a negative C-ABI status code (`<= -3`).
+@inline
+priv fn error_code(err: llama.core.Error) -> i32 {
+    match err {
+        .ContextFull { .. } => STOP_CONTEXT_FULL,
+        .GrammarError { .. } => ERR_GRAMMAR,
+        _ => ERR_ENGINE,
+    }
+}
+
+/// Returns the lowercase wire label for [[llama.core.Arch]].
+priv fn arch_label(arch: llama.core.Arch) -> str {
+    match arch {
+        .Llama => "llama",
+        .Qwen2 => "qwen2",
+    }
+}
+
+/// Returns the lowercase wire label for [[llama.core.ChatFormat]].
+priv fn chat_format_label(fmt: llama.core.ChatFormat) -> str {
+    match fmt {
+        .ChatMl => "chatml",
+        .Llama3 => "llama3",
+        .Mistral => "mistral",
+        .Raw => "raw",
+    }
+}
+
+/// Copies UTF-8 bytes of `s` into `out`, returning the byte count or [[ERR_BUF_TOO_SMALL]].
+priv fn copy_str_to_out(s: str, mut out: [u8]) -> i32 {
+    let bytes: [u8] = s
+    if bytes.len() > out.len() {
+        return ERR_BUF_TOO_SMALL
+    }
+    out.copy_bytes(bytes).to_i32()
+}
+
+/// Returns the freestanding WebAssembly C ABI version (`1`).
+@export("ll_abi_version")
+pub fn ll_abi_version() -> u32 {
+    1u32
+}
+
+/// Loads a GGUF model buffer into an owned session handle, returning `0` on failure.
+@export("ll_load")
+pub fn ll_load(gguf_bytes: [u8], max_seq: u32, seed: u64) -> u64 {
+    let gguf_data = gguf_bytes.to_vec()
+    let scfg = llama.core.SamplerConfig { seed, ..llama.core.SamplerConfig {} }
+    let .Ok(session) = try llama.core.Session.from_gguf(gguf_data, max_seq.to_u64(), scfg) else {
+        return 0u64
+    }
+    let ws = WasmSession {
+        gguf_data,
+        session,
+        pending_stop: .None,
+    }
+    match std.hot.try_box_new<WasmSession>(move ws) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+/// Releases the owned GGUF weights, KV cache, and hot-box slot for `handle` (no-op if invalid).
+@export("ll_free")
+pub fn ll_free(handle: u64) {
+    if std.hot.try_box_into_inner<WasmSession>(handle) is .Some(ws) {
+        ws.session.clear_constraint()
+    }
+}
+
+/// Serializes compact model metadata JSON into `out`, returning bytes written or `< 0` on error.
+@export("ll_model_info")
+pub fn ll_model_info(handle: u64, mut out: [u8]) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    let cfg = ws.session.config
+    let name_json = std.json.encode(cfg.name)
+    let arch_json = std.json.encode(arch_label(cfg.arch))
+    let fmt_json = std.json.encode(chat_format_label(ws.session.chat_format))
+    let json = "{\"name\":${name_json},\"arch\":${arch_json},\"layers\":${cfg.n_layers},\"embd\":${cfg.n_embd},\"heads\":${cfg.n_heads},\"kv_heads\":${cfg.n_kv_heads},\"vocab\":${cfg.n_vocab},\"ctx\":${cfg.max_seq_len},\"chat_format\":${fmt_json}}"
+    let len = out.len()
+    copy_str_to_out(json, mut out[0u64..len])
+}
+
+/// Updates sampling parameters and PRNG seed for `handle`, returning `0` on success.
+@export("ll_set_sampler")
+pub fn ll_set_sampler(
+    handle: u64,
+    temp: f32,
+    top_k: u32,
+    top_p: f32,
+    min_p: f32,
+    repeat_penalty: f32,
+    seed: u64,
+) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    let repeat_window: u64 = if repeat_penalty == 1.0f32 { 0u64 } else { 64u64 }
+    ws.session.set_sampler(llama.core.SamplerConfig {
+        temperature: temp,
+        top_k: top_k.to_u64(),
+        top_p,
+        min_p,
+        repeat_penalty,
+        repeat_window,
+        seed,
+    })
+    0i32
+}
+
+/// Attaches or clears a constrained-decoding grammar (`0 = clear`, `1 = JsonSchema`, `2 = Regex`).
+@export("ll_set_constraint")
+pub fn ll_set_constraint(handle: u64, kind: u32, spec: [u8]) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    if kind == 0u32 {
+        ws.session.clear_constraint()
+        return 0i32
+    }
+    let ck: llama.core.ConstraintKind = if kind == 1u32 {
+        .JsonSchema
+    } else if kind == 2u32 {
+        .Regex
+    } else {
+        return ERR_ARG
+    }
+    let .Ok(spec_str) = try std.bytes.to_str(spec) else { return ERR_ARG }
+    match try ws.session.set_constraint(ck, spec_str) {
+        .Ok(_) => 0i32,
+        .Err(err) => error_code(err),
+    }
+}
+
+/// Resets KV cache, sampler PRNG, grammar state, and token counters in place without reallocating.
+@export("ll_reset")
+pub fn ll_reset(handle: u64, seed: u64) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    ws.session.reset(seed)
+    ws.pending_stop = .None
+    0i32
+}
+
+/// Encodes and prefills raw UTF-8 `prompt` bytes into the KV cache, returning prompt token count.
+@export("ll_prefill_text")
+pub fn ll_prefill_text(handle: u64, prompt: [u8]) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    let .Ok(prompt_str) = try std.bytes.to_str(prompt) else { return ERR_ARG }
+    ws.pending_stop = .None
+    let res = provide { llama.core.Compute.Serial } {
+        try ws.session.prefill_text(ws.gguf_data, prompt_str)
+    }
+    match res {
+        .Ok(n) => n.to_i32(),
+        .Err(err) => error_code(err),
+    }
+}
+
+/// Formats `system` (optional if empty) and `user` with the model's auto-detected chat template and prefills.
+@export("ll_prefill_chat")
+pub fn ll_prefill_chat(handle: u64, system: [u8], user: [u8]) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    let .Ok(sys_str) = try std.bytes.to_str(system) else { return ERR_ARG }
+    let .Ok(user_str) = try std.bytes.to_str(user) else { return ERR_ARG }
+    let msgs: Vec<llama.core.ChatMessage> = []
+    if !sys_str.is_empty() {
+        msgs.push(llama.core.ChatMessage { role: .System, content: sys_str })
+    }
+    msgs.push(llama.core.ChatMessage { role: .User, content: user_str })
+    ws.pending_stop = .None
+    let res = provide { llama.core.Compute.Serial } {
+        try ws.session.prefill_chat(ws.gguf_data, msgs)
+    }
+    match res {
+        .Ok(n) => n.to_i32(),
+        .Err(err) => error_code(err),
+    }
+}
+
+/// Executes one autoregressive decode step, writing UTF-8 bytes to `out_utf8` or returning a negative stop/error code.
+///
+/// Stop codes: `-1` (EOS), `-2` (GrammarTerminated), `-3` (ContextFull). Errors are `<= -4`.
+@export("ll_step")
+pub fn ll_step(handle: u64, mut out_utf8: [u8]) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    if ws.pending_stop is .Some(reason) {
+        ws.pending_stop = .None
+        return stop_code(reason)
+    }
+    let res = provide { llama.core.Compute.Serial } {
+        try ws.session.step(ws.gguf_data)
+    }
+    let out_len = out_utf8.len()
+    match res {
+        .Ok(.Token { text, .. }) => copy_str_to_out(text, mut out_utf8[0u64..out_len]),
+        .Ok(.Done { reason, trailing }) => {
+            if !trailing.is_empty() {
+                ws.pending_stop = .Some(reason)
+                copy_str_to_out(trailing, mut out_utf8[0u64..out_len])
+            } else {
+                stop_code(reason)
+            }
+        }
+        .Err(err) => error_code(err),
+    }
+}
+
+/// Returns the current KV cache token position (`>= 0`), or [[ERR_HANDLE]] if `handle` is invalid.
+@export("ll_pos")
+pub fn ll_pos(handle: u64) -> i32 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    ws.session.pos.to_i32()
+}
+
+/// Keep-alive anchor for `--emit cdylib` builds so every `ll_*` export is retained in `llama.wasm`.
+@export("ll_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == ROOT_MAGIC {
+        let one: [u8; 1] = [0u8]
+        let out: [u8; 1] = [0u8]
+        let _ = ll_abi_version()
+        let h = ll_load(one, 0u32, 0u64)
+        let _ = ll_model_info(h, mut out)
+        let _ = ll_set_sampler(h, 0.7f32, 40u32, 0.9f32, 0.05f32, 1.1f32, 0u64)
+        let _ = ll_set_constraint(h, 0u32, one)
+        let _ = ll_reset(h, 0u64)
+        let _ = ll_prefill_text(h, one)
+        let _ = ll_prefill_chat(h, one, one)
+        let _ = ll_step(h, mut out)
+        let _ = ll_pos(h)
+        ll_free(h)
+    }
+    ROOT_MAGIC
+}

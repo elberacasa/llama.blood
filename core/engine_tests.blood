@@ -1,0 +1,243 @@
+/// End-to-end tests for `Session`, chat templates, JSON-Schema constrained generation,
+/// and the full zero-allocation decode hot path (`@budget(max_heap_allocs: 0)`).
+namespace llama.core
+
+/// Builds a synthetic GGUF v3 file with a custom JSON-friendly BPE vocabulary so we can test
+/// end-to-end constrained generation (`Session` + `GrammarEngine`) without external model files.
+priv fn build_json_vocab_gguf(n_embd: u64, n_layers: u64, max_seq: u64) -> Vec<u8> {
+    let tokens: [str; 16] = [
+        "<|endoftext|>",
+        "{",
+        "}",
+        "\"",
+        ":",
+        ",",
+        "ok",
+        "true",
+        "false",
+        "age",
+        "42",
+        " ",
+        "hello",
+        "world",
+        "bad",
+        "!",
+    ]
+    let n_vocab: u64 = 16
+    let n_heads: u64 = 4
+    let n_kv_heads: u64 = 2
+    let head_dim = n_embd / n_heads
+    let kv_dim = n_kv_heads * head_dim
+    let n_ff = n_embd * 2
+
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3u32)
+
+    let tensor_count: u64 = 2 + n_layers * 9
+    let kv_count: u64 = 15
+    w.push_u64_le(tensor_count)
+    w.push_u64_le(kv_count)
+
+    // Helper closures aren't storable, so emit KVs inline cleanly.
+    push_kv_str(mut w, "general.architecture", "llama")
+    push_kv_str(mut w, "general.name", "synthetic-json-test")
+    push_kv_u32(mut w, "llama.block_count", n_layers.to_u32())
+    push_kv_u32(mut w, "llama.embedding_length", n_embd.to_u32())
+    push_kv_u32(mut w, "llama.attention.head_count", n_heads.to_u32())
+    push_kv_u32(mut w, "llama.attention.head_count_kv", n_kv_heads.to_u32())
+    push_kv_u32(mut w, "llama.feed_forward_length", n_ff.to_u32())
+    push_kv_u32(mut w, "llama.context_length", max_seq.to_u32())
+    push_kv_f32(mut w, "llama.rope.freq_base", 10000.0)
+    push_kv_f32(mut w, "llama.attention.layer_norm_rms_epsilon", 1.0e-5)
+    push_kv_str(mut w, "tokenizer.ggml.model", "gpt2")
+    push_kv_u32(mut w, "tokenizer.ggml.bos_token_id", 0u32)
+    push_kv_u32(mut w, "tokenizer.ggml.eos_token_id", 0u32)
+    push_kv_bool(mut w, "tokenizer.ggml.add_bos_token", false)
+
+    // tokenizer.ggml.tokens array
+    push_str_len(mut w, "tokenizer.ggml.tokens")
+    w.push_u32_le(9u32) // Array
+    w.push_u32_le(8u32) // String
+    w.push_u64_le(n_vocab)
+    for t in tokens {
+        push_str_len(mut w, t)
+    }
+
+    // Collect tensor specs (name, d0, d1, ndims)
+    let names: Vec<str> = []
+    let d0s: Vec<u64> = []
+    let d1s: Vec<u64> = []
+    let ndims: Vec<u32> = []
+
+    names.push("token_embd.weight"); d0s.push(n_embd); d1s.push(n_vocab); ndims.push(2)
+    names.push("output_norm.weight"); d0s.push(n_embd); d1s.push(1); ndims.push(1)
+    for l in 0..n_layers {
+        names.push("blk.${l}.attn_norm.weight"); d0s.push(n_embd); d1s.push(1); ndims.push(1)
+        names.push("blk.${l}.attn_q.weight"); d0s.push(n_embd); d1s.push(n_embd); ndims.push(2)
+        names.push("blk.${l}.attn_k.weight"); d0s.push(n_embd); d1s.push(kv_dim); ndims.push(2)
+        names.push("blk.${l}.attn_v.weight"); d0s.push(n_embd); d1s.push(kv_dim); ndims.push(2)
+        names.push("blk.${l}.attn_output.weight"); d0s.push(n_embd); d1s.push(n_embd); ndims.push(2)
+        names.push("blk.${l}.ffn_norm.weight"); d0s.push(n_embd); d1s.push(1); ndims.push(1)
+        names.push("blk.${l}.ffn_gate.weight"); d0s.push(n_embd); d1s.push(n_ff); ndims.push(2)
+        names.push("blk.${l}.ffn_up.weight"); d0s.push(n_embd); d1s.push(n_ff); ndims.push(2)
+        names.push("blk.${l}.ffn_down.weight"); d0s.push(n_ff); d1s.push(n_embd); ndims.push(2)
+    }
+
+    // Emit tensor table with 32-byte aligned offsets.
+    let rel_off: u64 = 0
+    let offs: Vec<u64> = []
+    for i in 0..names.len() {
+        offs.push(rel_off)
+        push_str_len(mut w, names[i])
+        w.push_u32_le(ndims[i])
+        w.push_u64_le(d0s[i])
+        if ndims[i] == 2 { w.push_u64_le(d1s[i]) }
+        w.push_u32_le(0u32) // F32
+        w.push_u64_le(rel_off)
+        let bytes = d0s[i] * d1s[i] * 4
+        rel_off = ((rel_off + bytes + 31) / 32) * 32
+    }
+
+    // Pad header to 32-byte boundary
+    while w.view_of().len() % 32 != 0 { w.push_u8(0u8) }
+    let data_start = w.view_of().len()
+
+    // Deterministic non-zero weights
+    let rng = Rng.new(1337)
+    for i in 0..names.len() {
+        while w.view_of().len() - data_start < offs[i] { w.push_u8(0u8) }
+        let elems = d0s[i] * d1s[i]
+        let is_norm = ndims[i] == 1
+        for _ in 0..elems {
+            let val: f32 = if is_norm { 1.0 } else { (rng.next_f32() - 0.5) * 0.2 }
+            w.push_u32_le(val.to_bits())
+        }
+    }
+    w.into_vec()
+}
+
+priv fn push_str_len(mut w: std.bytes.Writer, s: str) {
+    let b: [u8] = s
+    w.push_u64_le(b.len())
+    w.push_bytes(b)
+}
+
+priv fn push_kv_bool(mut w: std.bytes.Writer, k: str, v: bool) {
+    push_str_len(mut w, k)
+    w.push_u32_le(7u32)
+    w.push_u8(if v { 1u8 } else { 0u8 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_id(mut sess: Session, data: [u8]) -> DecodeIdOutcome fails { Error } {
+    provide { Compute.Serial } {
+        sess.step_id(data)?
+    }
+}
+
+test "Session end-to-end JSON Schema constrained generation produces valid schema JSON" {
+    let buf = build_json_vocab_gguf(32, 1, 64)
+    let scfg = SamplerConfig {
+        temperature: 0.8,
+        top_k: 16,
+        top_p: 1.0,
+        min_p: 0.0,
+        repeat_penalty: 2.0,
+        repeat_window: 32,
+        seed: 7,
+    }
+    let sess = Session.from_gguf(buf, 64, scfg)?
+    let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"},"age":{"type":"integer"}},"required":["ok","age"],"additionalProperties":false}"#
+    sess.set_constraint(.JsonSchema, schema)?
+
+    provide { Compute.Serial } {
+        let prompt_ids: [u32; 2] = [12, 13]
+        let n_p = sess.prefill_tokens(buf, prompt_ids)?
+        assert n_p == 2
+
+        let out = std.bytes.Bytes.new()
+        let terminated = false
+        for _ in 0..48u64 {
+            match sess.step(buf)? {
+                .Token { text, .. } => out.push_str(text),
+                .Done { reason, trailing } => {
+                    out.push_str(trailing)
+                    assert reason == .GrammarTerminated
+                    terminated = true
+                    break
+                }
+            }
+        }
+        assert terminated
+        let json_str = out.to_str()?
+        let parsed = std.json.Value.parse(json_str)?
+        let _ = parsed.get("ok")?
+        let _ = parsed.get("age")?
+    }
+}
+
+test "Session.step_id executes forward + grammar mask + sample with zero heap allocations" {
+    let buf = build_json_vocab_gguf(32, 2, 32)
+    let sess = Session.from_gguf(buf, 32, SamplerConfig { temperature: 0.7, top_k: 8, seed: 99, ..SamplerConfig.greedy() })?
+    let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#
+    sess.set_constraint(.JsonSchema, schema)?
+
+    provide { Compute.Serial } {
+        let prompt_ids: [u32; 2] = [12, 13]
+        let _ = sess.prefill_tokens(buf, prompt_ids)?
+    }
+
+    // Run 6 consecutive decode steps under strict `@budget(max_heap_allocs: 0)`!
+    let emitted: u64 = 0
+    for _ in 0..8u64 {
+        match zero_alloc_step_id(mut sess, buf)? {
+            .Emit { .. } => emitted += 1,
+            .Stop { .. } => break,
+        }
+    }
+    assert emitted > 0
+}
+
+test "Session.reset reproduces identical output deterministically" {
+    let buf = build_json_vocab_gguf(32, 1, 16)
+    let cfg = SamplerConfig { temperature: 0.9, top_k: 8, top_p: 0.95, min_p: 0.0, repeat_penalty: 1.1, repeat_window: 16, seed: 42 }
+    let sess = Session.from_gguf(buf, 16, cfg)?
+
+    let run1: Vec<u32> = []
+    let run2: Vec<u32> = []
+    let prompt: [u32; 2] = [12, 13]
+    provide { Compute.Serial } {
+        let _ = sess.prefill_tokens(buf, prompt)?
+        for _ in 0..6u64 {
+            match sess.step_id(buf)? {
+                .Emit { id } => run1.push(id),
+                .Stop { .. } => break,
+            }
+        }
+        sess.reset(42)
+        let _ = sess.prefill_tokens(buf, prompt)?
+        for _ in 0..6u64 {
+            match sess.step_id(buf)? {
+                .Emit { id } => run2.push(id),
+                .Stop { .. } => break,
+            }
+        }
+    }
+    assert run1.len() == run2.len() && run1.len() > 0
+    for i in 0..run1.len() {
+        assert run1[i] == run2[i]
+    }
+}
+
+test "format_chat produces exact ChatML and Llama3 templates" {
+    let msgs: [ChatMessage; 2] = [
+        ChatMessage { role: .System, content: "Be brief." },
+        ChatMessage { role: .User, content: "Hi" },
+    ]
+    let chatml = format_chat(.ChatMl, msgs)
+    assert chatml == "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+
+    let llama3 = format_chat(.Llama3, msgs)
+    assert llama3 == "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+}

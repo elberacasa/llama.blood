@@ -1,0 +1,1265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>llama.blood — Pure Blood WebAssembly LLM Playground</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Live Telemetry HUD -->
+    <header class="hud">
+      <div class="hud-brand">
+        <button id="btn-rail-toggle" class="icon-btn mobile-only" title="Models & Constraints">Models</button>
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 1.2C8 1.2 3 6.8 3 10.2A5 5 0 0 0 13 10.2C13 6.8 8 1.2 8 1.2Z"/>
+          </svg>
+        </div>
+        <span class="brand-name">llama<span class="dot">.</span>blood</span>
+        <span id="status-dot" class="status-dot" data-state="loading" title="Initializing WebAssembly"></span>
+      </div>
+
+      <div class="hud-metrics" aria-label="Engine Telemetry">
+        <div class="hud-pill verified" title="Verified at compile time by Blood package capability rules">
+          <span class="mini-dot"></span>
+          <span>0 unsafe</span>
+        </div>
+        <div id="hud-imports" class="hud-pill verified" title="Verified live via WebAssembly.Module.imports(mod)">
+          <span class="mini-dot"></span>
+          <span>0 host imports</span>
+        </div>
+        <div id="hud-wasm-size" class="hud-pill" title="Freestanding wasm32-unknown-unknown binary size">
+          <span>WASM</span>
+          <strong>--</strong>
+        </div>
+        <div class="hud-pill" title="Prompt prefill throughput">
+          <span>PREFILL</span>
+          <strong id="hud-prefill">-- tok/s</strong>
+        </div>
+        <div class="hud-pill" title="Autoregressive decode throughput">
+          <span>DECODE</span>
+          <strong id="hud-decode">-- tok/s</strong>
+        </div>
+        <div class="hud-pill kv-pill" title="KV cache token position / context limit">
+          <span>KV</span>
+          <strong id="hud-kv">0 / --</strong>
+          <div class="kv-bar-track"><div id="hud-kv-bar" class="kv-bar-fill"></div></div>
+        </div>
+      </div>
+
+      <div class="hud-actions">
+        <button id="btn-drawer-toggle" class="icon-btn" aria-expanded="false" title="Sampler & System Controls">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+            <path d="M2 4h12M2 8h12M2 12h12"/>
+            <circle cx="5.5" cy="4" r="1.5" fill="currentColor"/>
+            <circle cx="10.5" cy="8" r="1.5" fill="currentColor"/>
+            <circle cx="6.5" cy="12" r="1.5" fill="currentColor"/>
+          </svg>
+          <span>Sampler</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workspace -->
+    <div class="workspace">
+      <!-- Left Rail: Model Loader + Constrained Decoding -->
+      <aside id="left-rail" class="rail">
+        <section class="rail-section">
+          <div class="section-head">
+            <span class="section-title">Model Weights (GGUF)</span>
+            <label title="Maximum KV cache sequence length">
+              <select id="ctx-select" class="inline-select">
+                <option value="512">ctx 512</option>
+                <option value="1024">ctx 1024</option>
+                <option value="2048" selected>ctx 2048</option>
+                <option value="4096">ctx 4096</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="model-cards">
+            <button
+              class="model-card"
+              data-model-url="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+              data-model-label="SmolLM2-135M-Instruct-Q4_K_M.gguf"
+            >
+              <div class="model-card-top">
+                <span class="model-card-name">SmolLM2-135M · Q4_K_M</span>
+                <span class="badge" data-cache-badge>~105 MB</span>
+              </div>
+              <div class="model-card-sub">
+                <span>4-bit K-quant · Fastest download</span>
+                <span>HF CDN</span>
+              </div>
+            </button>
+
+            <button
+              class="model-card"
+              data-model-url="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf"
+              data-model-label="SmolLM2-135M-Instruct-Q8_0.gguf"
+            >
+              <div class="model-card-top">
+                <span class="model-card-name">SmolLM2-135M · Q8_0</span>
+                <span class="badge" data-cache-badge>~145 MB</span>
+              </div>
+              <div class="model-card-sub">
+                <span>8-bit symmetric · High fidelity</span>
+                <span>HF CDN</span>
+              </div>
+            </button>
+          </div>
+
+          <div id="dropzone" class="dropzone" role="button" tabindex="0">
+            <input id="file-input" type="file" accept=".gguf" class="hidden">
+            <div class="dropzone-label">Drop local .gguf or browse</div>
+            <div class="dropzone-sub">Llama 3 · Qwen2.5 · SmolLM2 · Mistral (100% local)</div>
+          </div>
+
+          <div id="progress-box" class="progress-box hidden">
+            <div class="progress-row">
+              <span id="progress-phase">Downloading...</span>
+              <span id="progress-pct">0%</span>
+            </div>
+            <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
+            <div class="progress-row">
+              <span id="progress-bytes" style="color: var(--text-secondary)">0 MB</span>
+              <button id="btn-cancel-dl" class="link-btn danger">Cancel</button>
+            </div>
+          </div>
+
+          <div id="model-meta" class="model-meta hidden">
+            <div class="meta-title-row">
+              <span id="meta-name" class="meta-name">--</span>
+              <span id="meta-fmt" class="badge crimson">--</span>
+            </div>
+            <div class="meta-grid">
+              <div class="meta-cell"><span>Arch</span><span id="meta-arch">--</span></div>
+              <div class="meta-cell"><span>Layers</span><span id="meta-layers">--</span></div>
+              <div class="meta-cell"><span>Embd</span><span id="meta-embd">--</span></div>
+              <div class="meta-cell"><span>Heads</span><span id="meta-heads">--</span></div>
+              <div class="meta-cell"><span>Vocab</span><span id="meta-vocab">--</span></div>
+              <div class="meta-cell"><span>Load</span><span id="meta-load">--</span></div>
+            </div>
+            <div class="meta-footer">
+              <button id="btn-clear-cache" class="link-btn" title="Remove cached HuggingFace weights from browser storage">Clear Cache</button>
+              <button id="btn-unload" class="link-btn danger">Unload</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Constrained Decoding Controls -->
+        <section class="rail-section">
+          <div class="section-head">
+            <span class="section-title">Constrained Decoding</span>
+            <span id="constraint-badge" class="badge">OFF</span>
+          </div>
+
+          <div class="segmented" role="tablist" aria-label="Decoding Mode">
+            <button class="seg-btn active" data-mode="free" role="tab" aria-selected="true">Free Chat</button>
+            <button class="seg-btn" data-mode="json" role="tab" aria-selected="false">JSON Schema</button>
+            <button class="seg-btn" data-mode="regex" role="tab" aria-selected="false">Regex</button>
+          </div>
+
+          <!-- Mode: Free -->
+          <div id="panel-free" class="constraint-body">
+            <div class="constraint-note">
+              Unconstrained multi-turn chat running in a zero-allocation WebAssembly forward pass with persistent F16 KV cache across turns.
+            </div>
+          </div>
+
+          <!-- Mode: JSON Schema -->
+          <div id="panel-json" class="constraint-body hidden">
+            <div class="preset-row" id="json-presets">
+              <button class="preset-chip active" data-preset="person">Person Extractor</button>
+              <button class="preset-chip" data-preset="tool">Tool Call</button>
+              <button class="preset-chip" data-preset="sentiment">Sentiment</button>
+            </div>
+            <textarea id="schema-editor" class="code-editor" spellcheck="false" aria-label="JSON Schema"></textarea>
+            <div class="compile-bar">
+              <span id="json-compile-status" class="compile-status">Ready</span>
+              <button id="btn-fill-json-prompt" class="link-btn">Fill example prompt</button>
+            </div>
+          </div>
+
+          <!-- Mode: Regex -->
+          <div id="panel-regex" class="constraint-body hidden">
+            <div class="preset-row" id="regex-presets">
+              <button class="preset-chip active" data-preset="yesno">Yes / No</button>
+              <button class="preset-chip" data-preset="date">ISO Date</button>
+              <button class="preset-chip" data-preset="semver">SemVer</button>
+              <button class="preset-chip" data-preset="hex">Hex Color</button>
+            </div>
+            <input id="regex-editor" type="text" class="code-editor single-line" spellcheck="false" aria-label="Regular Expression">
+            <div class="compile-bar">
+              <span id="regex-compile-status" class="compile-status">Ready</span>
+              <button id="btn-fill-regex-prompt" class="link-btn">Fill example prompt</button>
+            </div>
+            <div class="helper-hint">
+              Precomputed-closure Thompson bitset NFA masks every token logit before sampling with zero decode allocations.
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Interactive Streaming Chat Stage -->
+      <main class="stage">
+        <div class="stage-bar">
+          <div class="stage-mode">
+            <span id="stage-mode-label">Free Chat · Multi-turn KV Cache</span>
+          </div>
+          <div class="stage-controls">
+            <button id="btn-replay" class="icon-btn" disabled title="Replay the last prompt with the current deterministic seed">
+              Replay
+            </button>
+            <button id="btn-reset" class="icon-btn" disabled title="Clear chat and reset KV cache (keeps weights loaded)">
+              Reset
+            </button>
+          </div>
+        </div>
+
+        <div id="messages" class="messages">
+          <div id="messages-inner" class="messages-inner">
+            <div id="empty-state" class="empty-state">
+              <div class="empty-kicker">Freestanding WebAssembly · Pure Blood</div>
+              <h1 class="empty-title">Run GGUF LLMs right inside your browser</h1>
+              <p class="empty-desc">
+                Zero <code>unsafe</code>, zero host imports, zero server calls. Load a SmolLM2 preset on the left (cached locally in Browser Cache API) or drag any Llama 3, Qwen2.5, or Mistral <code>.gguf</code> file onto this window.
+              </p>
+              <div class="starter-grid">
+                <button class="starter-btn" data-starter-mode="free" data-starter-prompt="Explain how WebAssembly SIMD speeds up quantized matrix multiplication in three concise bullet points.">
+                  <div>
+                    <div class="starter-title">Free Chat · Explain WASM SIMD Matvec</div>
+                    <div class="starter-sub">Multi-turn streaming with warm F16 KV cache</div>
+                  </div>
+                  <span class="badge">Free</span>
+                </button>
+                <button class="starter-btn" data-starter-mode="json" data-starter-preset="person" data-starter-prompt="Ada Lovelace is 36 years old, works as a mathematician, and lives in London.">
+                  <div>
+                    <div class="starter-title">JSON Schema · Person Extractor</div>
+                    <div class="starter-sub">Guaranteed schema-valid JSON via PDA logit masking</div>
+                  </div>
+                  <span class="badge crimson">JSON</span>
+                </button>
+                <button class="starter-btn" data-starter-mode="json" data-starter-preset="tool" data-starter-prompt="Check the current weather in Tokyo, limit 1 result, not urgent.">
+                  <div>
+                    <div class="starter-title">JSON Schema · Deterministic Tool Call</div>
+                    <div class="starter-sub">Strict enum + nested object arguments</div>
+                  </div>
+                  <span class="badge crimson">JSON</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-wrap">
+          <div class="composer">
+            <textarea
+              id="prompt-input"
+              rows="1"
+              placeholder="Load a model on the left, then ask anything..."
+              disabled
+            ></textarea>
+            <button id="btn-send" class="send-btn" disabled>Send</button>
+          </div>
+          <div class="composer-meta">
+            <span id="composer-hint">Enter to send · Shift+Enter for newline</span>
+            <span id="composer-seed">seed 42 · temp 0.70</span>
+          </div>
+        </div>
+      </main>
+
+      <!-- Right Collapsible Sampler Controls Drawer -->
+      <aside id="sampler-drawer" class="drawer collapsed" aria-label="Sampler Controls">
+        <div class="drawer-section">
+          <div class="section-head">
+            <span class="section-title">Sampling Parameters</span>
+            <button id="btn-sampler-defaults" class="link-btn">Defaults</button>
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span>Temperature</span>
+              <span id="val-temp" class="control-val">0.70</span>
+            </div>
+            <input id="rng-temp" type="range" min="0" max="2" step="0.05" value="0.7">
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span>Top-K</span>
+              <span id="val-topk" class="control-val">40</span>
+            </div>
+            <input id="rng-topk" type="range" min="1" max="100" step="1" value="40">
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span>Top-P</span>
+              <span id="val-topp" class="control-val">0.90</span>
+            </div>
+            <input id="rng-topp" type="range" min="0.1" max="1" step="0.05" value="0.9">
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span>Min-P</span>
+              <span id="val-minp" class="control-val">0.05</span>
+            </div>
+            <input id="rng-minp" type="range" min="0" max="0.5" step="0.01" value="0.05">
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span>Repeat Penalty</span>
+              <span id="val-rep" class="control-val">1.10</span>
+            </div>
+            <input id="rng-rep" type="range" min="1" max="1.5" step="0.05" value="1.1">
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span>Max Tokens</span>
+              <span id="val-maxtok" class="control-val">256</span>
+            </div>
+            <input id="rng-maxtok" type="range" min="32" max="1024" step="32" value="256">
+          </div>
+        </div>
+
+        <div class="drawer-section">
+          <div class="section-head">
+            <span class="section-title">Deterministic Replay</span>
+          </div>
+          <div class="control-group">
+            <div class="control-label">
+              <span>SplitMix64 Seed</span>
+            </div>
+            <div class="seed-row">
+              <input id="inp-seed" type="number" class="text-input" min="0" step="1" value="42">
+              <button id="btn-rand-seed" class="icon-btn" title="Pick a random seed">Random</button>
+            </div>
+            <div class="helper-hint">
+              Fixed seed guarantees bit-identical output across resets and replays on any browser.
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-section">
+          <div class="section-head">
+            <span class="section-title">System Prompt</span>
+            <button id="btn-sys-default" class="link-btn">Reset</button>
+          </div>
+          <textarea id="sys-prompt" class="sys-textarea">You are a concise, accurate engineering assistant.</textarea>
+          <div class="helper-hint">
+            Formatted automatically using the model's detected chat template (ChatML, Llama 3, Mistral, or Raw).
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Full-window drag-and-drop overlay -->
+  <div id="window-drop" class="window-drop-overlay">
+    <div class="window-drop-card">
+      <h3>Drop GGUF Model to Load Locally</h3>
+      <p>Runs 100% inside your browser's WebAssembly worker — zero bytes leave your machine.</p>
+    </div>
+  </div>
+
+  <script type="module">
+    const JSON_PRESETS = {
+      person: {
+        schema: JSON.stringify({
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            age: { type: 'integer' },
+            city: { type: 'string' },
+            occupation: { type: 'string' },
+          },
+          required: ['name', 'age', 'city', 'occupation'],
+          additionalProperties: false,
+        }, null, 2),
+        prompt: 'Ada Lovelace is 36 years old, works as a mathematician, and lives in London.',
+      },
+      tool: {
+        schema: JSON.stringify({
+          type: 'object',
+          properties: {
+            tool: { enum: ['get_weather', 'search_docs', 'run_sql'] },
+            arguments: {
+              type: 'object',
+              properties: {
+                query: { type: 'string' },
+                limit: { type: 'integer' },
+              },
+              required: ['query'],
+              additionalProperties: false,
+            },
+            urgent: { type: 'boolean' },
+          },
+          required: ['tool', 'arguments', 'urgent'],
+          additionalProperties: false,
+        }, null, 2),
+        prompt: 'Check the current weather in Tokyo, limit 1 result, not urgent.',
+      },
+      sentiment: {
+        schema: JSON.stringify({
+          type: 'object',
+          properties: {
+            sentiment: { enum: ['positive', 'neutral', 'negative'] },
+            confidence: { type: 'number' },
+            summary: { type: 'string' },
+          },
+          required: ['sentiment', 'confidence', 'summary'],
+          additionalProperties: false,
+        }, null, 2),
+        prompt: 'The new compiler is ridiculously fast and produces tiny zero-import WebAssembly binaries!',
+      },
+    };
+
+    const REGEX_PRESETS = {
+      yesno: {
+        pattern: '(yes|no)',
+        prompt: 'Is Paris the capital of France? Answer yes or no.',
+      },
+      date: {
+        pattern: '(19|20)[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])',
+        prompt: 'What date did Apollo 11 land on the Moon? Reply with YYYY-MM-DD.',
+      },
+      semver: {
+        pattern: '[0-9]+\\.[0-9]+\\.[0-9]+',
+        prompt: 'Suggest a semantic version number for a first stable release.',
+      },
+      hex: {
+        pattern: '#[0-9a-f]{6}',
+        prompt: 'Give a crimson red CSS hex color code.',
+      },
+    };
+
+    const DEFAULT_SYSTEM = 'You are a concise, accurate engineering assistant.';
+
+    // ── DOM References ───────────────────────────────────────────────────────
+    const $ = (id) => document.getElementById(id);
+    const statusDot = $('status-dot');
+    const hudImports = $('hud-imports');
+    const hudWasmSize = $('hud-wasm-size');
+    const hudPrefill = $('hud-prefill');
+    const hudDecode = $('hud-decode');
+    const hudKv = $('hud-kv');
+    const hudKvBar = $('hud-kv-bar');
+
+    const leftRail = $('left-rail');
+    const samplerDrawer = $('sampler-drawer');
+    const btnDrawerToggle = $('btn-drawer-toggle');
+    const btnRailToggle = $('btn-rail-toggle');
+
+    const ctxSelect = $('ctx-select');
+    const modelCards = [...document.querySelectorAll('.model-card')];
+    const dropzone = $('dropzone');
+    const fileInput = $('file-input');
+    const windowDrop = $('window-drop');
+
+    const progressBox = $('progress-box');
+    const progressPhase = $('progress-phase');
+    const progressPct = $('progress-pct');
+    const progressFill = $('progress-fill');
+    const progressBytes = $('progress-bytes');
+    const btnCancelDl = $('btn-cancel-dl');
+
+    const modelMeta = $('model-meta');
+    const metaName = $('meta-name');
+    const metaFmt = $('meta-fmt');
+    const metaArch = $('meta-arch');
+    const metaLayers = $('meta-layers');
+    const metaEmbd = $('meta-embd');
+    const metaHeads = $('meta-heads');
+    const metaVocab = $('meta-vocab');
+    const metaLoad = $('meta-load');
+    const btnClearCache = $('btn-clear-cache');
+    const btnUnload = $('btn-unload');
+
+    const segBtns = [...document.querySelectorAll('.seg-btn')];
+    const constraintBadge = $('constraint-badge');
+    const panelFree = $('panel-free');
+    const panelJson = $('panel-json');
+    const panelRegex = $('panel-regex');
+    const schemaEditor = $('schema-editor');
+    const regexEditor = $('regex-editor');
+    const jsonCompileStatus = $('json-compile-status');
+    const regexCompileStatus = $('regex-compile-status');
+    const stageModeLabel = $('stage-mode-label');
+
+    const messagesEl = $('messages');
+    const messagesInner = $('messages-inner');
+    const emptyState = $('empty-state');
+    const promptInput = $('prompt-input');
+    const btnSend = $('btn-send');
+    const btnReset = $('btn-reset');
+    const btnReplay = $('btn-replay');
+    const composerSeed = $('composer-seed');
+
+    const rngTemp = $('rng-temp');
+    const rngTopK = $('rng-topk');
+    const rngTopP = $('rng-topp');
+    const rngMinP = $('rng-minp');
+    const rngRep = $('rng-rep');
+    const rngMaxTok = $('rng-maxtok');
+    const inpSeed = $('inp-seed');
+    const sysPrompt = $('sys-prompt');
+
+    // ── App State ────────────────────────────────────────────────────────────
+    let wasmReady = false;
+    let modelLoaded = false;
+    let modelInfo = null;
+    let activeModelUrl = null;
+    let isLoadingModel = false;
+    let isGenerating = false;
+
+    let mode = 'free'; // 'free' | 'json' | 'regex'
+    let currentJsonPreset = 'person';
+    let currentRegexPreset = 'yesno';
+    let lastUserPrompt = '';
+    let turnCounter = 0;
+    const turns = new Map();
+
+    schemaEditor.value = JSON_PRESETS.person.schema;
+    regexEditor.value = REGEX_PRESETS.yesno.pattern;
+
+    // ── Helpers ──────────────────────────────────────────────────────────────
+    function fmtMB(bytes) {
+      return `${(bytes / 1048576).toFixed(1)} MB`;
+    }
+    function fmtKB(bytes) {
+      return `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    function escapeHtml(s) {
+      return s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+    function highlightJson(raw) {
+      const parsed = JSON.parse(raw);
+      const pretty = JSON.stringify(parsed, null, 2);
+      const escaped = escapeHtml(pretty);
+      return escaped.replace(
+        /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
+        (match) => {
+          if (/^"/.test(match)) {
+            if (/:$/.test(match)) {
+              return `<span class="j-key">${match.slice(0, -1)}</span>:`;
+            }
+            return `<span class="j-str">${match}</span>`;
+          }
+          if (/true|false/.test(match)) return `<span class="j-bool">${match}</span>`;
+          if (/null/.test(match)) return `<span class="j-null">${match}</span>`;
+          return `<span class="j-num">${match}</span>`;
+        }
+      );
+    }
+
+    function getSampler() {
+      return {
+        temp: parseFloat(rngTemp.value),
+        topK: parseInt(rngTopK.value, 10),
+        topP: parseFloat(rngTopP.value),
+        minP: parseFloat(rngMinP.value),
+        repeatPenalty: parseFloat(rngRep.value),
+        maxTokens: parseInt(rngMaxTok.value, 10),
+        seed: Math.max(0, parseInt(inpSeed.value, 10) || 0),
+      };
+    }
+
+    function getConstraint() {
+      if (mode === 'json') return { kind: 1, spec: schemaEditor.value.trim() };
+      if (mode === 'regex') return { kind: 2, spec: regexEditor.value.trim() };
+      return { kind: 0, spec: '' };
+    }
+
+    function getEffectiveSystemPrompt() {
+      const base = sysPrompt.value.trim();
+      if (mode === 'json') {
+        return `${base}\nOutput ONLY a single JSON value strictly matching this JSON Schema:\n${schemaEditor.value.trim()}`;
+      }
+      if (mode === 'regex') {
+        return `${base}\nOutput ONLY text strictly matching the regular expression: ${regexEditor.value.trim()}`;
+      }
+      return base;
+    }
+
+    function updateKvHud(pos, ctx) {
+      if (!ctx) {
+        hudKv.textContent = '0 / --';
+        hudKvBar.style.width = '0%';
+        return;
+      }
+      hudKv.textContent = `${pos} / ${ctx}`;
+      const pct = Math.min(100, (pos / ctx) * 100);
+      hudKvBar.style.width = `${pct.toFixed(1)}%`;
+    }
+
+    function updateUiState() {
+      const canSend = wasmReady && modelLoaded && !isLoadingModel;
+      promptInput.disabled = !canSend;
+      promptInput.placeholder = !wasmReady
+        ? 'Initializing freestanding WebAssembly runtime...'
+        : !modelLoaded
+        ? 'Load a model on the left (or drop a .gguf) to start...'
+        : mode === 'json'
+        ? 'Enter text to extract as schema-valid JSON...'
+        : mode === 'regex'
+        ? 'Enter prompt for regex-constrained output...'
+        : 'Message llama.blood...';
+
+      btnReset.disabled = !modelLoaded || isLoadingModel;
+      btnReplay.disabled = !modelLoaded || isLoadingModel || isGenerating || !lastUserPrompt;
+
+      if (isGenerating) {
+        btnSend.disabled = false;
+        btnSend.classList.add('stop-mode');
+        btnSend.innerHTML = `<svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect width="10" height="10" rx="1.5"/></svg><span>Stop</span>`;
+        statusDot.dataset.state = 'generating';
+      } else {
+        btnSend.disabled = !canSend || !promptInput.value.trim();
+        btnSend.classList.remove('stop-mode');
+        btnSend.textContent = 'Send';
+        statusDot.dataset.state = isLoadingModel ? 'loading' : modelLoaded ? 'ready' : wasmReady ? 'idle' : 'loading';
+      }
+
+      for (const card of modelCards) {
+        card.disabled = !wasmReady || isLoadingModel || isGenerating;
+        card.classList.toggle('loaded', modelLoaded && card.dataset.modelUrl === activeModelUrl);
+      }
+
+      const s = getSampler();
+      composerSeed.textContent = `seed ${s.seed} · ${s.temp === 0 ? 'greedy' : `temp ${s.temp.toFixed(2)}`}`;
+    }
+
+    function updateStageModeLabel() {
+      if (mode === 'json') {
+        stageModeLabel.textContent = 'JSON Schema · Zero-Alloc PDA Masking';
+        constraintBadge.textContent = 'JSON';
+        constraintBadge.className = 'badge crimson';
+      } else if (mode === 'regex') {
+        stageModeLabel.textContent = 'Regex · Bitset NFA Masking';
+        constraintBadge.textContent = 'REGEX';
+        constraintBadge.className = 'badge crimson';
+      } else {
+        stageModeLabel.textContent = 'Free Chat · Multi-turn KV Cache';
+        constraintBadge.textContent = 'OFF';
+        constraintBadge.className = 'badge';
+      }
+    }
+
+    function setMode(nextMode) {
+      mode = nextMode;
+      for (const b of segBtns) {
+        const active = b.dataset.mode === mode;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      }
+      panelFree.classList.toggle('hidden', mode !== 'free');
+      panelJson.classList.toggle('hidden', mode !== 'json');
+      panelRegex.classList.toggle('hidden', mode !== 'regex');
+      updateStageModeLabel();
+      updateUiState();
+      syncConstraintToWorker();
+    }
+
+    let constraintDebounce = null;
+    function syncConstraintToWorker(immediate = false) {
+      clearTimeout(constraintDebounce);
+      const run = () => {
+        const c = getConstraint();
+        if (c.kind === 1) {
+          try {
+            JSON.parse(c.spec);
+          } catch (e) {
+            jsonCompileStatus.textContent = `JSON syntax error`;
+            jsonCompileStatus.className = 'compile-status err';
+            return;
+          }
+        }
+        if (c.kind === 2 && !c.spec) {
+          regexCompileStatus.textContent = 'Enter a regex pattern';
+          regexCompileStatus.className = 'compile-status err';
+          return;
+        }
+        if (wasmReady && modelLoaded && !isGenerating) {
+          worker.postMessage({ type: 'set_constraint', kind: c.kind, spec: c.spec });
+        } else if (c.kind === 1) {
+          jsonCompileStatus.textContent = 'Valid JSON (compiles on load)';
+          jsonCompileStatus.className = 'compile-status ok';
+        } else if (c.kind === 2) {
+          regexCompileStatus.textContent = 'Ready (compiles on load)';
+          regexCompileStatus.className = 'compile-status ok';
+        }
+      };
+      if (immediate) run();
+      else constraintDebounce = setTimeout(run, 180);
+    }
+
+    function scrollBottom() {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    function appendUserBubble(text) {
+      emptyState.classList.add('hidden');
+      const el = document.createElement('div');
+      el.className = 'msg user';
+      el.innerHTML = `
+        <div class="msg-head"><span class="msg-role">User</span></div>
+        <div class="msg-body"></div>
+      `;
+      el.querySelector('.msg-body').textContent = text;
+      messagesInner.appendChild(el);
+      scrollBottom();
+    }
+
+    function appendAssistantTurn(turnId, isConstrained, seed) {
+      emptyState.classList.add('hidden');
+      const el = document.createElement('div');
+      el.className = `msg assistant${isConstrained ? ' constrained' : ''}`;
+      el.innerHTML = `
+        <div class="msg-head">
+          <span class="msg-role">llama.blood</span>
+          <span class="turn-badge"></span>
+        </div>
+        <div class="msg-body"><span class="stream-cursor"></span></div>
+        <div class="msg-foot">
+          <span class="turn-stats">Prefilling prompt...</span>
+          <span class="turn-actions"></span>
+        </div>
+      `;
+      messagesInner.appendChild(el);
+      scrollBottom();
+      const state = {
+        el,
+        body: el.querySelector('.msg-body'),
+        badge: el.querySelector('.turn-badge'),
+        stats: el.querySelector('.turn-stats'),
+        actions: el.querySelector('.turn-actions'),
+        text: '',
+        mode,
+        seed,
+        promptTokens: 0,
+        prefillTokPerSec: 0,
+      };
+      turns.set(turnId, state);
+      return state;
+    }
+
+    function appendErrorBanner(message) {
+      emptyState.classList.add('hidden');
+      const el = document.createElement('div');
+      el.className = 'msg error';
+      el.innerHTML = `
+        <div class="msg-head"><span class="msg-role">Runtime</span></div>
+        <div class="msg-body"></div>
+      `;
+      el.querySelector('.msg-body').textContent = message;
+      messagesInner.appendChild(el);
+      scrollBottom();
+    }
+
+    function sendPrompt(rawText, forceReset = false) {
+      const text = rawText.trim();
+      if (!text || !modelLoaded || isGenerating) return;
+
+      lastUserPrompt = text;
+      promptInput.value = '';
+      promptInput.style.height = 'auto';
+
+      const turnId = ++turnCounter;
+      const sampler = getSampler();
+      const constraint = getConstraint();
+      appendUserBubble(text);
+      appendAssistantTurn(turnId, constraint.kind !== 0, sampler.seed);
+
+      isGenerating = true;
+      updateUiState();
+
+      worker.postMessage({
+        type: 'generate',
+        turnId,
+        userText: text,
+        systemText: getEffectiveSystemPrompt(),
+        sampler,
+        constraint,
+        forceReset,
+      });
+    }
+
+    // ── Worker Setup ─────────────────────────────────────────────────────────
+    const worker = new Worker('./worker.js', { type: 'module' });
+
+    function updateCacheBadges(cachedUrls) {
+      const set = new Set(cachedUrls || []);
+      for (const card of modelCards) {
+        const badge = card.querySelector('[data-cache-badge]');
+        if (!badge) continue;
+        if (set.has(card.dataset.modelUrl)) {
+          badge.textContent = 'Cached';
+          badge.classList.add('cached');
+        } else {
+          badge.textContent = card.dataset.modelLabel.includes('Q4_K_M') ? '~105 MB' : '~145 MB';
+          badge.classList.remove('cached');
+        }
+      }
+    }
+
+    worker.onmessage = (event) => {
+      const msg = event.data;
+      switch (msg.type) {
+        case 'ready':
+          wasmReady = true;
+          hudImports.querySelector('span:last-child').textContent = `${msg.importsCount} host imports`;
+          hudWasmSize.querySelector('strong').textContent = `${fmtKB(msg.wasmGzipBytes)} gz`;
+          hudWasmSize.title = `WASM binary: ${msg.wasmRawBytes.toLocaleString()} B raw · ${msg.wasmGzipBytes.toLocaleString()} B gzipped (ABI v${msg.abiVersion})`;
+          updateCacheBadges(msg.cachedUrls);
+          updateUiState();
+          break;
+
+        case 'cache_updated':
+          updateCacheBadges(msg.cachedUrls);
+          break;
+
+        case 'load_progress':
+          progressBox.classList.remove('hidden');
+          if (msg.phase === 'download') {
+            const pct = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : 0;
+            progressPhase.textContent = 'Downloading GGUF...';
+            progressPct.textContent = msg.total > 0 ? `${pct.toFixed(0)}%` : '--';
+            progressFill.style.width = `${pct}%`;
+            const speed = msg.speedBps ? ` · ${(msg.speedBps / 1048576).toFixed(1)} MB/s` : '';
+            progressBytes.textContent = msg.total > 0
+              ? `${fmtMB(msg.loaded)} / ${fmtMB(msg.total)}${speed}`
+              : `${fmtMB(msg.loaded)}${speed}`;
+            btnCancelDl.classList.remove('hidden');
+          } else if (msg.phase === 'cache') {
+            progressPhase.textContent = 'Reading from Cache API...';
+            progressPct.textContent = '100%';
+            progressFill.style.width = '100%';
+            progressBytes.textContent = msg.total ? fmtMB(msg.total) : 'Cached locally';
+            btnCancelDl.classList.add('hidden');
+          } else if (msg.phase === 'read') {
+            progressPhase.textContent = 'Reading local file...';
+            progressPct.textContent = '50%';
+            progressFill.style.width = '50%';
+            progressBytes.textContent = fmtMB(msg.total || 0);
+            btnCancelDl.classList.add('hidden');
+          } else {
+            progressPhase.textContent = 'Initializing WASM session...';
+            progressPct.textContent = '100%';
+            progressFill.style.width = '100%';
+            progressBytes.textContent = fmtMB(msg.loaded || 0);
+            btnCancelDl.classList.add('hidden');
+          }
+          break;
+
+        case 'load_cancelled':
+          isLoadingModel = false;
+          progressBox.classList.add('hidden');
+          updateUiState();
+          break;
+
+        case 'model_loaded':
+          isLoadingModel = false;
+          modelLoaded = true;
+          modelInfo = msg.info;
+          progressBox.classList.add('hidden');
+          modelMeta.classList.remove('hidden');
+
+          metaName.textContent = msg.info.name || msg.label;
+          metaName.title = msg.label;
+          metaFmt.textContent = msg.info.chat_format;
+          metaArch.textContent = msg.info.arch;
+          metaLayers.textContent = String(msg.info.layers);
+          metaEmbd.textContent = String(msg.info.embd);
+          metaHeads.textContent = `${msg.info.heads}/${msg.info.kv_heads}`;
+          metaVocab.textContent = msg.info.vocab.toLocaleString();
+          metaLoad.textContent = `${Math.round(msg.loadMs)} ms${msg.fromCache ? ' (cached)' : ''}`;
+
+          updateKvHud(msg.pos, msg.info.ctx);
+          hudPrefill.textContent = '-- tok/s';
+          hudDecode.textContent = '-- tok/s';
+          updateUiState();
+          syncConstraintToWorker(true);
+          promptInput.focus();
+          break;
+
+        case 'unloaded':
+          modelLoaded = false;
+          modelInfo = null;
+          activeModelUrl = null;
+          modelMeta.classList.add('hidden');
+          updateKvHud(0, 0);
+          updateUiState();
+          break;
+
+        case 'constraint_status':
+          if (msg.kind === 1) {
+            jsonCompileStatus.textContent = msg.ok
+              ? `Compiled · ${msg.compileMs.toFixed(1)} ms`
+              : msg.error || 'Schema error';
+            jsonCompileStatus.className = `compile-status ${msg.ok ? 'ok' : 'err'}`;
+          } else if (msg.kind === 2) {
+            regexCompileStatus.textContent = msg.ok
+              ? `Compiled · ${msg.compileMs.toFixed(1)} ms`
+              : msg.error || 'Regex error';
+            regexCompileStatus.className = `compile-status ${msg.ok ? 'ok' : 'err'}`;
+          }
+          break;
+
+        case 'prefill_done': {
+          const st = turns.get(msg.turnId);
+          hudPrefill.textContent = `${msg.prefillTokPerSec.toFixed(1)} tok/s`;
+          updateKvHud(msg.pos, msg.ctx);
+          if (st) {
+            st.promptTokens = msg.promptTokens;
+            st.prefillTokPerSec = msg.prefillTokPerSec;
+            st.stats.textContent = `Prefilled ${msg.promptTokens} tok (${msg.prefillTokPerSec.toFixed(1)} t/s) · decoding...`;
+          }
+          break;
+        }
+
+        case 'token': {
+          const st = turns.get(msg.turnId);
+          hudDecode.textContent = `${msg.decodeTokPerSec.toFixed(1)} tok/s`;
+          updateKvHud(msg.pos, msg.ctx);
+          if (st) {
+            st.text += msg.text;
+            st.body.textContent = st.text;
+            const cur = document.createElement('span');
+            cur.className = 'stream-cursor';
+            st.body.appendChild(cur);
+            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s)`;
+            scrollBottom();
+          }
+          break;
+        }
+
+        case 'done': {
+          isGenerating = false;
+          const st = turns.get(msg.turnId);
+          updateKvHud(msg.pos, msg.ctx);
+          if (msg.decodeTokPerSec > 0) {
+            hudDecode.textContent = `${msg.decodeTokPerSec.toFixed(1)} tok/s`;
+          }
+          if (st) {
+            if (msg.reason === 'error' && msg.errorMessage) {
+              st.el.classList.add('error');
+              st.body.textContent = msg.errorMessage;
+            } else if (st.mode === 'json' && st.text.trim()) {
+              try {
+                st.body.innerHTML = highlightJson(st.text);
+                st.badge.innerHTML = `<span class="badge cached">Valid JSON · ${msg.reason === 'grammar' ? 'GrammarTerminated' : msg.reason}</span>`;
+              } catch {
+                st.body.textContent = st.text;
+              }
+            } else {
+              st.body.textContent = st.text || (msg.errorMessage || '(empty response)');
+              if (st.mode === 'regex' && msg.reason === 'grammar') {
+                st.badge.innerHTML = `<span class="badge cached">Regex Matched · GrammarTerminated</span>`;
+              } else if (msg.reason === 'stopped') {
+                st.badge.innerHTML = `<span class="badge">Stopped</span>`;
+              } else if (msg.reason === 'context_full') {
+                st.badge.innerHTML = `<span class="badge crimson">Context Full</span>`;
+              }
+            }
+
+            const stopLabel =
+              msg.reason === 'eos' ? 'EOS' :
+              msg.reason === 'grammar' ? 'GrammarTerminated' :
+              msg.reason === 'stopped' ? 'Stopped' :
+              msg.reason === 'max_tokens' ? 'Max tokens' :
+              msg.reason === 'context_full' ? 'Context full' : 'Error';
+
+            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s) · ${stopLabel} · seed ${st.seed}`;
+
+            if (st.text) {
+              const copyBtn = document.createElement('button');
+              copyBtn.className = 'link-btn';
+              copyBtn.textContent = 'Copy';
+              copyBtn.onclick = () => {
+                navigator.clipboard?.writeText(st.text);
+                copyBtn.textContent = 'Copied';
+                setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
+              };
+              st.actions.appendChild(copyBtn);
+            }
+          }
+          updateUiState();
+          promptInput.focus();
+          break;
+        }
+
+        case 'reset_done':
+          updateKvHud(msg.pos, msg.ctx);
+          break;
+
+        case 'error':
+          isLoadingModel = false;
+          isGenerating = false;
+          progressBox.classList.add('hidden');
+          statusDot.dataset.state = 'error';
+          appendErrorBanner(msg.message);
+          updateUiState();
+          break;
+      }
+    };
+
+    worker.postMessage({ type: 'init' });
+
+    // ── Event Listeners ──────────────────────────────────────────────────────
+    btnDrawerToggle.addEventListener('click', () => {
+      const open = samplerDrawer.classList.toggle('collapsed') === false;
+      btnDrawerToggle.classList.toggle('active', open);
+      btnDrawerToggle.setAttribute('aria-expanded', String(open));
+    });
+
+    btnRailToggle.addEventListener('click', () => {
+      leftRail.classList.toggle('open');
+    });
+
+    for (const card of modelCards) {
+      card.addEventListener('click', () => {
+        if (!wasmReady || isLoadingModel || isGenerating) return;
+        isLoadingModel = true;
+        activeModelUrl = card.dataset.modelUrl;
+        leftRail.classList.remove('open');
+        updateUiState();
+        worker.postMessage({
+          type: 'load_url',
+          url: card.dataset.modelUrl,
+          label: card.dataset.modelLabel,
+          maxSeq: parseInt(ctxSelect.value, 10),
+          seed: getSampler().seed,
+        });
+      });
+    }
+
+    function loadLocalFile(file) {
+      if (!file || !wasmReady || isLoadingModel || isGenerating) return;
+      if (!file.name.toLowerCase().endsWith('.gguf')) {
+        appendErrorBanner(`Expected a .gguf file, got "${file.name}".`);
+        return;
+      }
+      isLoadingModel = true;
+      activeModelUrl = null;
+      leftRail.classList.remove('open');
+      updateUiState();
+      worker.postMessage({
+        type: 'load_file',
+        file,
+        maxSeq: parseInt(ctxSelect.value, 10),
+        seed: getSampler().seed,
+      });
+    }
+
+    dropzone.addEventListener('click', () => fileInput.click());
+    dropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') fileInput.click();
+    });
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files?.[0]) loadLocalFile(fileInput.files[0]);
+      fileInput.value = '';
+    });
+
+    let dragDepth = 0;
+    window.addEventListener('dragenter', (e) => {
+      if (e.dataTransfer?.types?.includes('Files')) {
+        dragDepth += 1;
+        windowDrop.classList.add('visible');
+      }
+    });
+    window.addEventListener('dragover', (e) => {
+      e.preventDefault();
+    });
+    window.addEventListener('dragleave', () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) windowDrop.classList.remove('visible');
+    });
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      windowDrop.classList.remove('visible');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) loadLocalFile(file);
+    });
+
+    btnCancelDl.addEventListener('click', () => {
+      worker.postMessage({ type: 'cancel_download' });
+    });
+
+    btnClearCache.addEventListener('click', () => {
+      worker.postMessage({ type: 'clear_cache' });
+    });
+
+    btnUnload.addEventListener('click', () => {
+      worker.postMessage({ type: 'unload' });
+    });
+
+    // Constrained decoding tabs & presets
+    for (const btn of segBtns) {
+      btn.addEventListener('click', () => setMode(btn.dataset.mode));
+    }
+
+    $('json-presets').addEventListener('click', (e) => {
+      const chip = e.target.closest('.preset-chip');
+      if (!chip) return;
+      currentJsonPreset = chip.dataset.preset;
+      for (const c of $('json-presets').querySelectorAll('.preset-chip')) {
+        c.classList.toggle('active', c === chip);
+      }
+      schemaEditor.value = JSON_PRESETS[currentJsonPreset].schema;
+      syncConstraintToWorker(true);
+    });
+
+    $('regex-presets').addEventListener('click', (e) => {
+      const chip = e.target.closest('.preset-chip');
+      if (!chip) return;
+      currentRegexPreset = chip.dataset.preset;
+      for (const c of $('regex-presets').querySelectorAll('.preset-chip')) {
+        c.classList.toggle('active', c === chip);
+      }
+      regexEditor.value = REGEX_PRESETS[currentRegexPreset].pattern;
+      syncConstraintToWorker(true);
+    });
+
+    schemaEditor.addEventListener('input', () => syncConstraintToWorker(false));
+    regexEditor.addEventListener('input', () => syncConstraintToWorker(false));
+
+    $('btn-fill-json-prompt').addEventListener('click', () => {
+      promptInput.value = JSON_PRESETS[currentJsonPreset].prompt;
+      updateUiState();
+      promptInput.focus();
+    });
+
+    $('btn-fill-regex-prompt').addEventListener('click', () => {
+      promptInput.value = REGEX_PRESETS[currentRegexPreset].prompt;
+      updateUiState();
+      promptInput.focus();
+    });
+
+    // Starter prompt cards
+    for (const btn of document.querySelectorAll('.starter-btn')) {
+      btn.addEventListener('click', () => {
+        const sMode = btn.dataset.starterMode || 'free';
+        const sPreset = btn.dataset.starterPreset;
+        if (sMode === 'json' && sPreset && JSON_PRESETS[sPreset]) {
+          currentJsonPreset = sPreset;
+          schemaEditor.value = JSON_PRESETS[sPreset].schema;
+          for (const c of $('json-presets').querySelectorAll('.preset-chip')) {
+            c.classList.toggle('active', c.dataset.preset === sPreset);
+          }
+        }
+        setMode(sMode);
+        promptInput.value = btn.dataset.starterPrompt || '';
+        updateUiState();
+        if (modelLoaded && !isGenerating) {
+          sendPrompt(promptInput.value, true);
+        } else {
+          promptInput.focus();
+        }
+      });
+    }
+
+    // Composer & actions
+    promptInput.addEventListener('input', () => {
+      promptInput.style.height = 'auto';
+      promptInput.style.height = `${Math.min(160, promptInput.scrollHeight)}px`;
+      updateUiState();
+    });
+
+    promptInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        if (!isGenerating && promptInput.value.trim()) {
+          sendPrompt(promptInput.value);
+        }
+      }
+    });
+
+    btnSend.addEventListener('click', () => {
+      if (isGenerating) {
+        worker.postMessage({ type: 'stop' });
+      } else {
+        sendPrompt(promptInput.value);
+      }
+    });
+
+    btnReset.addEventListener('click', () => {
+      worker.postMessage({ type: 'reset', seed: getSampler().seed });
+      turns.clear();
+      for (const child of [...messagesInner.children]) {
+        if (child !== emptyState) child.remove();
+      }
+      emptyState.classList.remove('hidden');
+      hudPrefill.textContent = '-- tok/s';
+      hudDecode.textContent = '-- tok/s';
+      updateUiState();
+    });
+
+    btnReplay.addEventListener('click', () => {
+      if (!lastUserPrompt || isGenerating || !modelLoaded) return;
+      sendPrompt(lastUserPrompt, true);
+    });
+
+    // Sampler slider bindings
+    function bindRange(el, labelEl, fmt) {
+      const update = () => {
+        labelEl.textContent = fmt(parseFloat(el.value));
+        updateUiState();
+        if (modelLoaded && !isGenerating) {
+          worker.postMessage({ type: 'set_sampler', sampler: getSampler() });
+        }
+      };
+      el.addEventListener('input', update);
+      update();
+    }
+
+    bindRange(rngTemp, $('val-temp'), (v) => (v === 0 ? '0.00 (greedy)' : v.toFixed(2)));
+    bindRange(rngTopK, $('val-topk'), (v) => String(Math.round(v)));
+    bindRange(rngTopP, $('val-topp'), (v) => v.toFixed(2));
+    bindRange(rngMinP, $('val-minp'), (v) => v.toFixed(2));
+    bindRange(rngRep, $('val-rep'), (v) => v.toFixed(2));
+    bindRange(rngMaxTok, $('val-maxtok'), (v) => String(Math.round(v)));
+
+    inpSeed.addEventListener('input', () => {
+      updateUiState();
+      if (modelLoaded && !isGenerating) {
+        worker.postMessage({ type: 'set_sampler', sampler: getSampler() });
+      }
+    });
+
+    $('btn-rand-seed').addEventListener('click', () => {
+      inpSeed.value = String(Math.floor(Math.random() * 1_000_000));
+      inpSeed.dispatchEvent(new Event('input'));
+    });
+
+    $('btn-sampler-defaults').addEventListener('click', () => {
+      rngTemp.value = '0.7';
+      rngTopK.value = '40';
+      rngTopP.value = '0.9';
+      rngMinP.value = '0.05';
+      rngRep.value = '1.1';
+      rngMaxTok.value = '256';
+      inpSeed.value = '42';
+      for (const el of [rngTemp, rngTopK, rngTopP, rngMinP, rngRep, rngMaxTok, inpSeed]) {
+        el.dispatchEvent(new Event('input'));
+      }
+    });
+
+    $('btn-sys-default').addEventListener('click', () => {
+      sysPrompt.value = DEFAULT_SYSTEM;
+    });
+
+    updateStageModeLabel();
+    updateUiState();
+  </script>
+</body>
+</html>

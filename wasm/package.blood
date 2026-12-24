@@ -1,0 +1,12 @@
+/// `llama.wasm`: freestanding, zero-import `wasm32-unknown-unknown` build of `llama.core`.
+Package {
+    name: "llama.wasm"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "llama.core" }
+    ]
+    ffi: Ffi {
+        symbols: ["ll_*"]
+    }
+}

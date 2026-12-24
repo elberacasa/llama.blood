@@ -1,0 +1,10 @@
+.blood/
+target/
+out/
+models/
+*.gguf
+*.wasm
+!web/*.wasm
+.DS_Store
+__pycache__/
+*.pyc

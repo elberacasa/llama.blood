@@ -1,0 +1,228 @@
+/// GGUF metadata decoding and hyperparameter validation for [[ModelConfig]].
+namespace llama.core
+
+/// Decodes a non-negative integer KV entry of any GGUF integer width as `u64`.
+priv fn kv_as_u64(entry: gguf.KvEntry, data: [u8]) -> Option<u64> {
+    match entry.value_type {
+        .Uint64 | .Int64 => entry.as_u64(data),
+        .Uint32 | .Int32 => match entry.as_u32(data) {
+            .Some(v) => .Some(v.to_u64()),
+            .None => .None,
+        },
+        .Uint16 | .Int16 => match entry.as_u16(data) {
+            .Some(v) => .Some(v.to_u64()),
+            .None => .None,
+        },
+        .Uint8 | .Int8 => match entry.as_u8(data) {
+            .Some(v) => .Some(v.to_u64()),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Decodes a floating-point KV entry (`Float32` or `Float64`) as `f32`.
+priv fn kv_as_f32(entry: gguf.KvEntry, data: [u8]) -> Option<f32> {
+    match entry.value_type {
+        .Float32 => entry.as_f32(data),
+        .Float64 => match entry.as_f64(data) {
+            .Some(v) => .Some(v.to_f32()),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Parses and validates [[ModelConfig]] from a GGUF v2/v3 byte buffer.
+///
+/// When `max_seq_cap > 0`, `max_seq_len` is clamped to at most `max_seq_cap`.
+/// Leaves `tied_embeddings` as `false`; [[ModelWeights.from_gguf]] updates it when
+/// `output.weight` is absent.
+pub fn ModelConfig.from_gguf(data: [u8], max_seq_cap: u64) -> ModelConfig fails { Error } {
+    let info = gguf.inspect(data, data.len())
+    if !info.is_ok() {
+        fail .InvalidGguf { status: info.status }
+    }
+
+    let .Some(arch_span) = info.arch else {
+        fail .MissingKey { key: "general.architecture" }
+    }
+    let .Some(arch_str) = arch_span.to_str(data) else {
+        fail .MissingKey { key: "general.architecture" }
+    }
+
+    let (arch, rope_style): (Arch, RopeStyle) = if arch_str == "llama" {
+        (.Llama, .Norm)
+    } else if arch_str == "qwen2" {
+        (.Qwen2, .NeoX)
+    } else {
+        fail .UnsupportedArch { arch: move arch_str }
+    }
+
+    let name: str = match info.name {
+        .Some(sp) => sp.to_str(data) ?? "unnamed",
+        .None => "unnamed",
+    }
+
+    let k_block_count = "${arch_str}.block_count"
+    let k_embd = "${arch_str}.embedding_length"
+    let k_heads = "${arch_str}.attention.head_count"
+    let k_kv_heads = "${arch_str}.attention.head_count_kv"
+    let k_key_len = "${arch_str}.attention.key_length"
+    let k_ff = "${arch_str}.feed_forward_length"
+    let k_ctx = "${arch_str}.context_length"
+    let k_rope_dim = "${arch_str}.rope.dimension_count"
+    let k_rope_base = "${arch_str}.rope.freq_base"
+    let k_rms_eps = "${arch_str}.attention.layer_norm_rms_epsilon"
+    let k_vocab = "${arch_str}.vocab_size"
+
+    let opt_layers: Option<u64> = .None
+    let opt_embd: Option<u64> = .None
+    let opt_heads: Option<u64> = .None
+    let opt_kv_heads: Option<u64> = .None
+    let opt_key_len: Option<u64> = .None
+    let opt_ff: Option<u64> = .None
+    let opt_ctx: Option<u64> = .None
+    let opt_rope_dim: Option<u64> = .None
+    let opt_rope_base: Option<f32> = .None
+    let opt_rms_eps: Option<f32> = .None
+    let opt_vocab_kv: Option<u64> = .None
+    let opt_tokens_count: Option<u64> = .None
+
+    // Single pass over GGUF KV entries so large tokenizer arrays are skipped at most once.
+    let it = gguf.KvIter.new(info)
+    while it.next(data) is .Some(entry) {
+        let .Some(kb) = entry.key.slice(data) else { continue }
+        if std.bytes.eq(kb, k_block_count) {
+            opt_layers = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_embd) {
+            opt_embd = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_heads) {
+            opt_heads = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_kv_heads) {
+            opt_kv_heads = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_key_len) {
+            opt_key_len = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_ff) {
+            opt_ff = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_ctx) {
+            opt_ctx = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_rope_dim) {
+            opt_rope_dim = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, k_rope_base) {
+            opt_rope_base = kv_as_f32(entry, data)
+        } else if std.bytes.eq(kb, k_rms_eps) {
+            opt_rms_eps = kv_as_f32(entry, data)
+        } else if std.bytes.eq(kb, k_vocab) {
+            opt_vocab_kv = kv_as_u64(entry, data)
+        } else if std.bytes.eq(kb, "tokenizer.ggml.tokens") {
+            if entry.as_array_info(data) is .Some(arr) {
+                opt_tokens_count = .Some(arr.count)
+            }
+        }
+    }
+
+    let .Some(n_layers) = opt_layers else {
+        fail .MissingKey { key: move k_block_count }
+    }
+    let .Some(n_embd) = opt_embd else {
+        fail .MissingKey { key: move k_embd }
+    }
+    let .Some(n_heads) = opt_heads else {
+        fail .MissingKey { key: move k_heads }
+    }
+    let .Some(n_ff) = opt_ff else {
+        fail .MissingKey { key: move k_ff }
+    }
+
+    if n_layers == 0 {
+        fail .InvalidConfig { detail: "n_layers must be > 0" }
+    }
+    if n_embd == 0 {
+        fail .InvalidConfig { detail: "n_embd must be > 0" }
+    }
+    if n_heads == 0 {
+        fail .InvalidConfig { detail: "n_heads must be > 0" }
+    }
+    if n_ff == 0 {
+        fail .InvalidConfig { detail: "n_ff must be > 0" }
+    }
+
+    let n_kv_heads = opt_kv_heads ?? n_heads
+    if n_kv_heads == 0 {
+        fail .InvalidConfig { detail: "n_kv_heads must be > 0" }
+    }
+    if n_heads % n_kv_heads != 0 {
+        fail .InvalidConfig { detail: "n_heads must be divisible by n_kv_heads" }
+    }
+
+    let head_dim = opt_key_len ?? (n_embd / n_heads)
+    if head_dim == 0 {
+        fail .InvalidConfig { detail: "head_dim must be > 0" }
+    }
+
+    let q_dim = n_heads.checked_mul(head_dim) catch {
+        std.Overflow {} => fail .InvalidConfig { detail: "q_dim overflow" }
+    }
+    let kv_dim = n_kv_heads.checked_mul(head_dim) catch {
+        std.Overflow {} => fail .InvalidConfig { detail: "kv_dim overflow" }
+    }
+
+    let ctx_raw = opt_ctx ?? 2048u64
+    let max_seq_len = if max_seq_cap > 0 && ctx_raw > max_seq_cap {
+        max_seq_cap
+    } else {
+        ctx_raw
+    }
+    if max_seq_len == 0 {
+        fail .InvalidConfig { detail: "max_seq_len must be > 0" }
+    }
+
+    let rope_dim = opt_rope_dim ?? head_dim
+    if rope_dim == 0 || rope_dim > head_dim || rope_dim % 2 != 0 {
+        fail .InvalidConfig { detail: "rope_dim must be even and in 1..=head_dim" }
+    }
+
+    let rope_freq_base = opt_rope_base ?? 10000.0f32
+    if !(rope_freq_base > 0.0) || !rope_freq_base.is_finite() {
+        fail .InvalidConfig { detail: "rope_freq_base must be finite and > 0" }
+    }
+
+    let rms_norm_eps = opt_rms_eps ?? 1e-5f32
+    if !(rms_norm_eps > 0.0) || !rms_norm_eps.is_finite() {
+        fail .InvalidConfig { detail: "rms_norm_eps must be finite and > 0" }
+    }
+
+    let n_vocab: u64 = if opt_tokens_count is .Some(c) && c > 0 {
+        c
+    } else if opt_vocab_kv is .Some(v) && v > 0 {
+        v
+    } else if gguf.find_tensor(data, info, "token_embd.weight") is .Some(t) {
+        t.dims[1]
+    } else {
+        0
+    }
+    if n_vocab == 0 {
+        fail .InvalidConfig { detail: "n_vocab must be > 0" }
+    }
+
+    ModelConfig {
+        arch,
+        rope_style,
+        name: move name,
+        n_vocab,
+        n_embd,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        q_dim,
+        kv_dim,
+        n_ff,
+        max_seq_len,
+        rope_dim,
+        rope_freq_base,
+        rms_norm_eps,
+        tied_embeddings: false,
+    }
+}

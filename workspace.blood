@@ -1,0 +1,10 @@
+/// `llama.blood` workspace: zero-unsafe, zero-allocation-decode GGUF LLM inference engine.
+Workspace {
+    toolchain: "0.0.22"
+    members: ["core", "cli", "wasm"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

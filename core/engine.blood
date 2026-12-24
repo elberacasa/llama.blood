@@ -1,0 +1,265 @@
+/// High-level streaming inference session tying GGUF weights, KV cache, tokenizer,
+/// zero-allocation transformer forward pass, sampler, and grammar constraints together.
+///
+/// Pure Blood (`caps: []`, zero `unsafe`, zero FFI): both `llama.cli` and `llama.wasm`
+/// drive this exact [[Session]] struct.
+namespace llama.core
+
+/// Reason autoregressive generation stopped.
+@derive(Copy, Eq, Show)
+pub enum StopReason {
+    /// Model emitted an EOS / EOT stop token.
+    Eos,
+    /// Active JSON Schema or Regex constraint reached a valid terminal state.
+    GrammarTerminated,
+    /// KV cache reached `cfg.max_seq_len`.
+    ContextFull,
+}
+
+/// Result of one autoregressive decoding step.
+@derive(Eq, Show)
+pub enum StepOutcome {
+    /// Emitted one generated token with its streaming UTF-8 text delta.
+    Token { id: u32, text: str },
+    /// Generation ended; `trailing` holds any flushed incomplete UTF-8 bytes (normally `""`).
+    Done { reason: StopReason, trailing: str },
+}
+
+/// Complete, reusable inference session over a GGUF byte slice (`mmap` or WASM linear memory).
+pub struct Session {
+    pub config: ModelConfig,
+    pub weights: ModelWeights,
+    pub tokenizer: Tokenizer,
+    pub chat_format: ChatFormat,
+    pub kv: KvCache,
+    pub state: ScratchState,
+    pub sampler: Sampler,
+    pub grammar: Option<GrammarEngine>,
+    pub decoder: Utf8StreamDecoder,
+    pub pos: u64,
+    pub prompt_tokens: u64,
+    pub generated_tokens: u64,
+    priv pending_token: Option<u32>,
+    priv decode_buf: std.bytes.Bytes,
+}
+
+/// Loads config, zero-copy weight spans, tokenizer, and pre-allocated state from a GGUF buffer.
+pub fn Session.from_gguf(
+    data: [u8],
+    max_seq_cap: u64,
+    sampler_cfg: SamplerConfig,
+) -> Session fails { Error } {
+    let config = ModelConfig.from_gguf(data, max_seq_cap)?
+    let weights = ModelWeights.from_gguf(data, mut config)?
+    let tokenizer = Tokenizer.from_gguf(data)?
+    let chat_format = ChatFormat.detect(tokenizer)
+    let kv = KvCache.new(config)
+    let state = ScratchState.new(config, data, weights.rope_freqs)
+    let sampler = Sampler.new(config.n_vocab, sampler_cfg)
+    Session {
+        config,
+        weights,
+        tokenizer,
+        chat_format,
+        kv,
+        state,
+        sampler,
+        grammar: .None,
+        decoder: Utf8StreamDecoder.new(),
+        pos: 0,
+        prompt_tokens: 0,
+        generated_tokens: 0,
+        pending_token: .None,
+        decode_buf: std.bytes.Bytes.with_capacity(64),
+    }
+}
+
+/// Clears conversation state and KV cache in place without reallocating buffers.
+pub fn Session.reset(mut sess: Session, seed: u64) {
+    sess.kv.clear()
+    sess.sampler.reset(seed)
+    let g_owned = std.mem.replace(mut sess.grammar, .None)
+    if g_owned is .Some(ge) {
+        ge.reset()
+        sess.grammar = .Some(move ge)
+    }
+    sess.decoder.clear()
+    sess.decode_buf.clear()
+    sess.pos = 0
+    sess.prompt_tokens = 0
+    sess.generated_tokens = 0
+    sess.pending_token = .None
+}
+
+/// Replaces sampling parameters without reallocating buffers.
+pub fn Session.set_sampler(mut sess: Session, config: SamplerConfig) {
+    sess.sampler = Sampler.new(sess.config.n_vocab, config)
+}
+
+/// Compiles and attaches a JSON Schema or Regex constraint to all subsequent decode steps.
+pub fn Session.set_constraint(mut sess: Session, kind: ConstraintKind, spec: str) fails { Error } {
+    let gvocab = sess.tokenizer.build_grammar_vocab()
+    let engine = GrammarEngine.compile(
+        gvocab.offsets,
+        gvocab.data,
+        gvocab.stop_ids,
+        gvocab.special_ids,
+        sess.config.n_vocab.to_u32(),
+        kind,
+        spec,
+    )?
+    sess.grammar = .Some(move engine)
+}
+
+/// Detaches any active constrained-decoding grammar.
+pub fn Session.clear_constraint(mut sess: Session) {
+    let prev = std.mem.replace(mut sess.grammar, .None)
+    if prev is .Some(g) {
+        g.close()
+    }
+}
+
+/// Prefills `tokens` into the KV cache, skipping `lm_head` on intermediate tokens for speed.
+///
+/// Leaves `sess.state.logits` hot for the first generated token.
+pub fn Session.prefill_tokens(
+    mut sess: Session,
+    data: [u8],
+    tokens: [u32],
+) -> u64 needs { Compute } fails { Error } {
+    let n = tokens.len()
+    if n == 0 {
+        return 0
+    }
+    if sess.pending_token is .Some(prev) {
+        if sess.pos >= sess.config.max_seq_len {
+            fail .ContextFull { max_seq_len: sess.config.max_seq_len }
+        }
+        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, prev, sess.pos, .Prefill)?
+        sess.pos += 1
+        sess.pending_token = .None
+    }
+    if sess.pos + n > sess.config.max_seq_len {
+        fail .ContextFull { max_seq_len: sess.config.max_seq_len }
+    }
+    for i in 0..n {
+        let tok = tokens[i]
+        let mode = if i + 1 == n { ForwardMode.Decode } else { ForwardMode.Prefill }
+        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, tok, sess.pos, mode)?
+        sess.sampler.record_token(tok)
+        sess.pos += 1
+    }
+    sess.prompt_tokens += n
+    n
+}
+
+/// Encodes `prompt` and prefills its tokens into the KV cache.
+pub fn Session.prefill_text(
+    mut sess: Session,
+    data: [u8],
+    prompt: str,
+) -> u64 needs { Compute } fails { Error } {
+    let add_bos = sess.tokenizer.add_bos && sess.pos == 0
+    let tokens = sess.tokenizer.encode(prompt, .{ add_bos, parse_special: true })
+    if tokens.is_empty() {
+        if sess.tokenizer.bos_id is .Some(bos) {
+            let single: [u32; 1] = [bos]
+            return sess.prefill_tokens(data, single)?
+        }
+        return 0
+    }
+    sess.prefill_tokens(data, tokens)?
+}
+
+/// Formats `messages` using the auto-detected chat template and prefills them.
+pub fn Session.prefill_chat(
+    mut sess: Session,
+    data: [u8],
+    messages: [ChatMessage],
+) -> u64 needs { Compute } fails { Error } {
+    let formatted = format_chat(sess.chat_format, messages)
+    sess.prefill_text(data, formatted)?
+}
+
+/// Zero-allocation inner decode step: advances transformer (if pending), applies optional
+/// grammar mask, samples the next token ID, and updates grammar + repetition state.
+///
+/// Returns `.Some(token_id)` to continue or `.None` with the terminal [[StopReason]] written
+/// via [[DecodeIdOutcome]]. Enforced `@budget(max_heap_allocs: 0)` in `core/engine_tests.blood`.
+@derive(Copy, Eq, Show)
+pub enum DecodeIdOutcome {
+    Emit { id: u32 },
+    Stop { reason: StopReason },
+}
+
+/// Executes one allocation-free token step (forward + grammar mask + sample + accept).
+pub fn Session.step_id(
+    mut sess: Session,
+    data: [u8],
+) -> DecodeIdOutcome needs { Compute } fails { Error } {
+    if sess.pending_token is .Some(prev) {
+        if sess.pos >= sess.config.max_seq_len {
+            return .Stop { reason: .ContextFull }
+        }
+        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, prev, sess.pos, .Decode)?
+        sess.pos += 1
+        sess.pending_token = .None
+    }
+
+    // Apply active grammar bitmask before sampling (zero allocs).
+    let has_grammar = sess.grammar is .Some(_)
+    if has_grammar {
+        let g_opt = std.mem.replace(mut sess.grammar, .None)
+        if g_opt is .Some(g) {
+            let mask_res = try g.mask_logits(mut sess.state.logits)
+            sess.grammar = .Some(move g)
+            match mask_res {
+                .Ok(_) => ()
+                .Err(e) => fail e
+            }
+        }
+    }
+
+    let id = sess.sampler.sample(mut sess.state.logits)
+
+    if has_grammar {
+        let g_opt = std.mem.replace(mut sess.grammar, .None)
+        if g_opt is .Some(g) {
+            let acc_res = try g.accept_token(id)
+            sess.grammar = .Some(move g)
+            match acc_res {
+                .Ok(terminated) => {
+                    if terminated {
+                        return .Stop { reason: .GrammarTerminated }
+                    }
+                }
+                .Err(e) => fail e
+            }
+        }
+    }
+
+    if sess.tokenizer.is_stop_token(id) {
+        return .Stop { reason: .Eos }
+    }
+
+    sess.sampler.record_token(id)
+    sess.generated_tokens += 1
+    sess.pending_token = .Some(id)
+    .Emit { id }
+}
+
+/// Executes one streaming decode step and decodes the emitted token into UTF-8 text.
+pub fn Session.step(
+    mut sess: Session,
+    data: [u8],
+) -> StepOutcome needs { Compute } fails { Error } {
+    match sess.step_id(data)? {
+        .Stop { reason } => .Done { reason, trailing: sess.decoder.flush() },
+        .Emit { id } => {
+            sess.decode_buf.clear()
+            sess.tokenizer.decode_token_bytes(id, true, mut sess.decode_buf)
+            let text = sess.decoder.push_bytes(sess.decode_buf.view_of())
+            .Token { id, text }
+        }
+    }
+}

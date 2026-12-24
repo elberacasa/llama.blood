@@ -1,0 +1,128 @@
+/// Pure-Blood chat template auto-detection and formatting (ChatML, Llama 3, Mistral, Raw).
+///
+/// Lives in `llama.core` (`caps: []`) so native CLI, OpenAI SSE server, and the browser
+/// WebAssembly playground all produce identical prompt tokens.
+namespace llama.core
+
+/// Chat prompt wire format auto-detected from GGUF vocabulary tokens.
+@derive(Copy, Eq, Show)
+pub enum ChatFormat {
+    /// `<|im_start|>role\n...<|im_end|>\n` (Qwen2 / Qwen2.5, SmolLM2).
+    ChatMl,
+    /// `<|start_header_id|>role<|end_header_id|>\n\n...<|eot_id|>` (Llama 3 / 3.2).
+    Llama3,
+    /// `[INST] ... [/INST]` (Mistral / Llama 2 Instruct).
+    Mistral,
+    /// Plain prompt passthrough (base models).
+    Raw,
+}
+
+/// Speaker role in a multi-turn conversation.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+}
+
+/// One turn of a chat conversation.
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: str,
+}
+
+/// Returns the canonical lowercase role label (`"system"`, `"user"`, `"assistant"`).
+pub fn Role.as_str(role: Role) -> str {
+    match role {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+    }
+}
+
+/// Parses an OpenAI-compatible role string into [[Role]].
+pub fn Role.from_str(s: str) -> Option<Role> {
+    if s == "system" { return .Some(.System) }
+    if s == "user" { return .Some(.User) }
+    if s == "assistant" { return .Some(.Assistant) }
+    .None
+}
+
+priv fn has_vocab_token(tok: Tokenizer, needle: str) -> bool {
+    for t in tok.vocab {
+        if t == needle { return true }
+    }
+    false
+}
+
+/// Auto-detects the chat prompt format from special tokens present in `tok`.
+pub fn ChatFormat.detect(tok: Tokenizer) -> ChatFormat {
+    if has_vocab_token(tok, "<|im_start|>") && has_vocab_token(tok, "<|im_end|>") {
+        return .ChatMl
+    }
+    if has_vocab_token(tok, "<|start_header_id|>") && has_vocab_token(tok, "<|eot_id|>") {
+        return .Llama3
+    }
+    if has_vocab_token(tok, "[INST]") {
+        return .Mistral
+    }
+    .Raw
+}
+
+/// Formats `messages` into a model prompt ending with the assistant generation prefix.
+pub fn format_chat(fmt: ChatFormat, messages: [ChatMessage]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    match fmt {
+        .ChatMl => {
+            for m in messages {
+                out.push_str("<|im_start|>")
+                out.push_str(m.role.as_str())
+                out.push_byte('\n')
+                out.push_str(m.content)
+                out.push_str("<|im_end|>\n")
+            }
+            out.push_str("<|im_start|>assistant\n")
+        }
+        .Llama3 => {
+            for m in messages {
+                out.push_str("<|start_header_id|>")
+                out.push_str(m.role.as_str())
+                out.push_str("<|end_header_id|>\n\n")
+                out.push_str(m.content)
+                out.push_str("<|eot_id|>")
+            }
+            out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        }
+        .Mistral => {
+            let sys = ""
+            for m in messages {
+                match m.role {
+                    .System => sys = m.content.clone(),
+                    .User => {
+                        out.push_str("[INST] ")
+                        if !sys.is_empty() {
+                            out.push_str(sys)
+                            out.push_str("\n\n")
+                            sys = ""
+                        }
+                        out.push_str(m.content)
+                        out.push_str(" [/INST]")
+                    }
+                    .Assistant => {
+                        out.push_byte(' ')
+                        out.push_str(m.content)
+                        out.push_str("</s>")
+                    }
+                }
+            }
+        }
+        .Raw => {
+            for m in messages {
+                if !out.is_empty() { out.push_byte('\n') }
+                out.push_str(m.content)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,8 @@
+/// `llama.core`: pure-Blood, zero-unsafe, zero-allocation-decode GGUF LLM inference engine.
+///
+/// Compiles unchanged (`caps: []`, zero host I/O, zero `unsafe`) to native Apple Silicon / x86-64
+/// (with ARM64 `SDOT` / FMA SIMD and multi-core `PoolTasks`) and freestanding `wasm32-unknown-unknown`.
+namespace llama.core
+
+/// Semantic version of `llama.blood`.
+pub const VERSION: str = "0.1.0"

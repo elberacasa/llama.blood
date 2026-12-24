@@ -1,0 +1,1136 @@
+/// Native CLI entry point, argument parser, zero-copy GGUF loader, and subcommands
+/// (`inspect`, `run`, `chat`, `bench`, `serve`) for `llama.blood`.
+namespace llama.cli
+
+/// Default maximum tokens generated per request when `-n` / `--max-tokens` is omitted.
+pub const DEFAULT_MAX_TOKENS: u64 = 256
+
+/// Default maximum context length when `--ctx` is omitted.
+pub const DEFAULT_CTX: u64 = 2048
+
+/// Default benchmark prompt length when `--prompt-len` is omitted.
+pub const DEFAULT_BENCH_PROMPT_LEN: u64 = 64
+
+/// Default benchmark generation length when `--gen-len` is omitted.
+pub const DEFAULT_BENCH_GEN_LEN: u64 = 64
+
+/// Default HTTP bind address for `llama.blood serve`.
+pub const DEFAULT_SERVE_HOST: str = "127.0.0.1"
+
+/// Default HTTP bind port for `llama.blood serve`.
+pub const DEFAULT_SERVE_PORT: u16 = 8080
+
+/// Structured CLI argument or runtime error surfaced cleanly to stderr.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str,
+}
+
+/// Optional grammar constraint passed via `--json-schema` or `--regex`.
+@derive(Eq, Show)
+pub struct ConstraintArg {
+    pub kind: llama.core.ConstraintKind,
+    pub spec: str,
+}
+
+/// Parsed options for `llama.blood inspect`.
+@derive(Eq, Show)
+pub struct InspectOptions {
+    pub model: str,
+}
+
+/// Parsed options for `llama.blood run`.
+@derive(Eq, Show)
+pub struct RunOptions {
+    pub model: str,
+    pub prompt: Option<str> = .None,
+    pub read_stdin: bool = false,
+    pub system: Option<str> = .None,
+    pub chat: bool = false,
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    pub sampler: llama.core.SamplerConfig = llama.core.SamplerConfig {},
+    pub ctx: u64 = DEFAULT_CTX,
+    pub constraint: Option<ConstraintArg> = .None,
+    pub serial: bool = false,
+    pub stats: bool = false,
+}
+
+/// Parsed options for `llama.blood chat`.
+@derive(Eq, Show)
+pub struct ChatOptions {
+    pub model: str,
+    pub system: Option<str> = .None,
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS,
+    pub sampler: llama.core.SamplerConfig = llama.core.SamplerConfig {},
+    pub ctx: u64 = DEFAULT_CTX,
+    pub serial: bool = false,
+    pub stats: bool = false,
+}
+
+/// Parsed options for `llama.blood bench`.
+@derive(Eq, Show)
+pub struct BenchOptions {
+    pub model: str,
+    pub prompt_len: u64 = DEFAULT_BENCH_PROMPT_LEN,
+    pub gen_len: u64 = DEFAULT_BENCH_GEN_LEN,
+    pub ctx: u64 = DEFAULT_CTX,
+    pub serial: bool = false,
+}
+
+/// Parsed options for `llama.blood serve`.
+@derive(Eq, Show)
+pub struct ServeOptions {
+    pub model: str,
+    pub host: str = DEFAULT_SERVE_HOST,
+    pub port: u16 = DEFAULT_SERVE_PORT,
+    pub ctx: u64 = DEFAULT_CTX,
+    pub serial: bool = false,
+}
+
+/// Top-level parsed CLI command.
+@derive(Eq, Show)
+pub enum Command {
+    Help { topic: Option<str> },
+    Version,
+    Inspect(InspectOptions),
+    Run(RunOptions),
+    Chat(ChatOptions),
+    Bench(BenchOptions),
+    Serve(ServeOptions),
+}
+
+// ============================================================================
+// Argument Parsing
+// ============================================================================
+
+/// Splits `--flag=value` into `("--flag", .Some("value"))`, or leaves flag intact with `.None`.
+priv fn split_flag_eq(arg: str) -> (str, Option<str>) {
+    if !arg.starts_with("--") {
+        return (arg.clone(), .None)
+    }
+    let eq = std.text.find_byte_in(arg, 2, arg.len(), '=')
+    if eq < arg.len() {
+        (arg[0..eq].clone(), .Some(arg[eq + 1..arg.len()].clone()))
+    } else {
+        (arg.clone(), .None)
+    }
+}
+
+/// Consumes a required flag value either from an inline `=value` suffix or the next argv element.
+priv fn next_flag_value(
+    args: [str],
+    mut idx: u64,
+    flag: str,
+    move inline_val: Option<str>,
+) -> str fails { Error } {
+    if move inline_val is .Some(v) {
+        return v
+    }
+    if idx + 1 >= args.len() {
+        fail Error { message: "flag '$flag' requires a value" }
+    }
+    idx += 1
+    args[idx].clone()
+}
+
+/// Parses a `u64` flag value with a descriptive error.
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { Error } {
+    std.num.parse_u64(raw) catch {
+        _ => fail Error { message: "invalid integer for $flag: '$raw'" }
+    }
+}
+
+/// Parses a `u16` flag value with a descriptive error.
+priv fn parse_u16_flag(flag: str, raw: str) -> u16 fails { Error } {
+    std.num.parse_u16(raw) catch {
+        _ => fail Error { message: "invalid port for $flag: '$raw'" }
+    }
+}
+
+/// Parses a finite `f32` flag value with a descriptive error.
+priv fn parse_f32_flag(flag: str, raw: str) -> f32 fails { Error } {
+    let val = std.num.parse_f32(raw) catch {
+        _ => fail Error { message: "invalid float for $flag: '$raw'" }
+    }
+    if !val.is_finite() {
+        fail Error { message: "non-finite float for $flag: '$raw'" }
+    }
+    val
+}
+
+/// Validates numerical bounds on a [[llama.core.SamplerConfig]].
+pub fn validate_sampler(config: llama.core.SamplerConfig) fails { Error } {
+    if !config.temperature.is_finite() || config.temperature < 0.0 {
+        fail Error { message: "--temp must be finite and >= 0" }
+    }
+    if !config.top_p.is_finite() || config.top_p <= 0.0 || config.top_p > 1.0 {
+        fail Error { message: "--top-p must be in (0, 1]" }
+    }
+    if !config.min_p.is_finite() || config.min_p < 0.0 || config.min_p > 1.0 {
+        fail Error { message: "--min-p must be in [0, 1]" }
+    }
+    if !config.repeat_penalty.is_finite() || config.repeat_penalty < 0.0 {
+        fail Error { message: "--repeat-penalty must be finite and >= 0" }
+    }
+}
+
+/// Applies `--greedy` shorthand (`--temp 0 --top-k 1 --repeat-penalty 1.0`).
+priv fn apply_greedy(mut cfg: llama.core.SamplerConfig) {
+    cfg.temperature = 0.0
+    cfg.top_k = 1
+    cfg.repeat_penalty = 1.0
+}
+
+/// Attempts to consume a shared sampling flag (`--temp`, `--top-k`, `--top-p`, `--min-p`,
+/// `--repeat-penalty`, `--seed`, `--greedy`). Returns `true` if handled.
+priv fn parse_sampler_flag(
+    args: [str],
+    mut idx: u64,
+    flag: str,
+    move inline_val: Option<str>,
+    mut cfg: llama.core.SamplerConfig,
+) -> bool fails { Error } {
+    if flag == "--temp" {
+        let raw = next_flag_value(args, mut idx, flag, move inline_val)?
+        cfg.temperature = parse_f32_flag(flag, raw)?
+        return true
+    }
+    if flag == "--top-k" {
+        let raw = next_flag_value(args, mut idx, flag, move inline_val)?
+        cfg.top_k = parse_u64_flag(flag, raw)?
+        return true
+    }
+    if flag == "--top-p" {
+        let raw = next_flag_value(args, mut idx, flag, move inline_val)?
+        cfg.top_p = parse_f32_flag(flag, raw)?
+        return true
+    }
+    if flag == "--min-p" {
+        let raw = next_flag_value(args, mut idx, flag, move inline_val)?
+        cfg.min_p = parse_f32_flag(flag, raw)?
+        return true
+    }
+    if flag == "--repeat-penalty" {
+        let raw = next_flag_value(args, mut idx, flag, move inline_val)?
+        cfg.repeat_penalty = parse_f32_flag(flag, raw)?
+        return true
+    }
+    if flag == "--seed" {
+        let raw = next_flag_value(args, mut idx, flag, move inline_val)?
+        cfg.seed = parse_u64_flag(flag, raw)?
+        return true
+    }
+    if flag == "--greedy" {
+        if inline_val is .Some(_) {
+            fail Error { message: "flag '--greedy' does not take a value" }
+        }
+        apply_greedy(mut cfg)
+        return true
+    }
+    false
+}
+
+/// Rejects an unexpected inline `=value` on a boolean flag.
+priv fn reject_bool_value(flag: str, inline_val: Option<str>) fails { Error } {
+    if inline_val is .Some(_) {
+        fail Error { message: "flag '$flag' does not take a value" }
+    }
+}
+
+priv fn parse_inspect(args: [str]) -> Command fails { Error } {
+    let model: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help { topic: .Some("inspect") }
+        }
+        if arg.starts_with("-") {
+            fail Error { message: "unknown flag for inspect: '$arg'" }
+        }
+        if model is .Some(_) {
+            fail Error { message: "unexpected extra argument for inspect: '$arg'" }
+        }
+        model = .Some(arg.clone())
+        i += 1
+    }
+    let .Some(path) = model else {
+        fail Error { message: "inspect requires <model.gguf>" }
+    }
+    .Inspect(InspectOptions { model: move path })
+}
+
+priv fn parse_run(args: [str]) -> Command fails { Error } {
+    let model: Option<str> = .None
+    let opts = RunOptions { model: "" }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help { topic: .Some("run") }
+        }
+        let (flag, inline_val) = split_flag_eq(arg)
+        if flag == "-p" || flag == "--prompt" {
+            let val = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.prompt = .Some(move val)
+        } else if flag == "--stdin" {
+            reject_bool_value(flag, inline_val)?
+            opts.read_stdin = true
+        } else if flag == "--system" {
+            let val = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.system = .Some(move val)
+        } else if flag == "--chat" {
+            reject_bool_value(flag, inline_val)?
+            opts.chat = true
+        } else if flag == "-n" || flag == "--max-tokens" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.max_tokens = parse_u64_flag(flag, raw)?
+        } else if flag == "--ctx" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.ctx = parse_u64_flag(flag, raw)?
+        } else if flag == "--json-schema" {
+            if opts.constraint is .Some(_) {
+                fail Error { message: "--json-schema and --regex cannot be combined" }
+            }
+            let spec = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.constraint = .Some(ConstraintArg { kind: .JsonSchema, spec: move spec })
+        } else if flag == "--regex" {
+            if opts.constraint is .Some(_) {
+                fail Error { message: "--json-schema and --regex cannot be combined" }
+            }
+            let spec = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.constraint = .Some(ConstraintArg { kind: .Regex, spec: move spec })
+        } else if flag == "--serial" {
+            reject_bool_value(flag, inline_val)?
+            opts.serial = true
+        } else if flag == "--stats" {
+            reject_bool_value(flag, inline_val)?
+            opts.stats = true
+        } else if parse_sampler_flag(args, mut i, flag, move inline_val, mut opts.sampler)? {
+            // handled
+        } else if arg.starts_with("-") {
+            fail Error { message: "unknown flag for run: '$arg'" }
+        } else if model is .None {
+            model = .Some(arg.clone())
+        } else {
+            fail Error { message: "unexpected positional argument for run: '$arg'" }
+        }
+        i += 1
+    }
+    let .Some(path) = model else {
+        fail Error { message: "run requires <model.gguf>" }
+    }
+    if opts.prompt is .None && !opts.read_stdin {
+        fail Error { message: "run requires -p/--prompt <text> or --stdin" }
+    }
+    if opts.prompt is .Some(_) && opts.read_stdin {
+        fail Error { message: "run cannot combine -p/--prompt with --stdin" }
+    }
+    if opts.ctx == 0 {
+        fail Error { message: "--ctx must be > 0" }
+    }
+    validate_sampler(opts.sampler)?
+    opts.model = move path
+    .Run(move opts)
+}
+
+priv fn parse_chat(args: [str]) -> Command fails { Error } {
+    let model: Option<str> = .None
+    let opts = ChatOptions { model: "" }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help { topic: .Some("chat") }
+        }
+        let (flag, inline_val) = split_flag_eq(arg)
+        if flag == "--system" {
+            let val = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.system = .Some(move val)
+        } else if flag == "-n" || flag == "--max-tokens" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.max_tokens = parse_u64_flag(flag, raw)?
+        } else if flag == "--ctx" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.ctx = parse_u64_flag(flag, raw)?
+        } else if flag == "--serial" {
+            reject_bool_value(flag, inline_val)?
+            opts.serial = true
+        } else if flag == "--stats" {
+            reject_bool_value(flag, inline_val)?
+            opts.stats = true
+        } else if parse_sampler_flag(args, mut i, flag, move inline_val, mut opts.sampler)? {
+            // handled
+        } else if arg.starts_with("-") {
+            fail Error { message: "unknown flag for chat: '$arg'" }
+        } else if model is .None {
+            model = .Some(arg.clone())
+        } else {
+            fail Error { message: "unexpected positional argument for chat: '$arg'" }
+        }
+        i += 1
+    }
+    let .Some(path) = model else {
+        fail Error { message: "chat requires <model.gguf>" }
+    }
+    if opts.ctx == 0 {
+        fail Error { message: "--ctx must be > 0" }
+    }
+    validate_sampler(opts.sampler)?
+    opts.model = move path
+    .Chat(move opts)
+}
+
+priv fn parse_bench(args: [str]) -> Command fails { Error } {
+    let model: Option<str> = .None
+    let opts = BenchOptions { model: "" }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help { topic: .Some("bench") }
+        }
+        let (flag, inline_val) = split_flag_eq(arg)
+        if flag == "--prompt-len" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.prompt_len = parse_u64_flag(flag, raw)?
+        } else if flag == "--gen-len" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.gen_len = parse_u64_flag(flag, raw)?
+        } else if flag == "--ctx" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.ctx = parse_u64_flag(flag, raw)?
+        } else if flag == "--serial" {
+            reject_bool_value(flag, inline_val)?
+            opts.serial = true
+        } else if arg.starts_with("-") {
+            fail Error { message: "unknown flag for bench: '$arg'" }
+        } else if model is .None {
+            model = .Some(arg.clone())
+        } else {
+            fail Error { message: "unexpected positional argument for bench: '$arg'" }
+        }
+        i += 1
+    }
+    let .Some(path) = model else {
+        fail Error { message: "bench requires <model.gguf>" }
+    }
+    if opts.prompt_len == 0 {
+        fail Error { message: "--prompt-len must be > 0" }
+    }
+    if opts.gen_len == 0 {
+        fail Error { message: "--gen-len must be > 0" }
+    }
+    if opts.ctx == 0 {
+        fail Error { message: "--ctx must be > 0" }
+    }
+    opts.model = move path
+    .Bench(move opts)
+}
+
+priv fn parse_serve(args: [str]) -> Command fails { Error } {
+    let model: Option<str> = .None
+    let opts = ServeOptions { model: "" }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help { topic: .Some("serve") }
+        }
+        let (flag, inline_val) = split_flag_eq(arg)
+        if flag == "--host" {
+            opts.host = next_flag_value(args, mut i, flag, move inline_val)?
+        } else if flag == "--port" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.port = parse_u16_flag(flag, raw)?
+        } else if flag == "--ctx" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.ctx = parse_u64_flag(flag, raw)?
+        } else if flag == "--serial" {
+            reject_bool_value(flag, inline_val)?
+            opts.serial = true
+        } else if arg.starts_with("-") {
+            fail Error { message: "unknown flag for serve: '$arg'" }
+        } else if model is .None {
+            model = .Some(arg.clone())
+        } else {
+            fail Error { message: "unexpected positional argument for serve: '$arg'" }
+        }
+        i += 1
+    }
+    let .Some(path) = model else {
+        fail Error { message: "serve requires <model.gguf>" }
+    }
+    if opts.ctx == 0 {
+        fail Error { message: "--ctx must be > 0" }
+    }
+    let _ = parse_bind_addr(opts.host, opts.port)?
+    opts.model = move path
+    .Serve(move opts)
+}
+
+/// Parses command-line arguments (excluding argv[0]) into a typed [[Command]].
+pub fn parse_cli(args: [str]) -> Command fails { Error } {
+    if args.is_empty() {
+        return .Help { topic: .None }
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        let topic: Option<str> = if args.len() > 1 { .Some(args[1].clone()) } else { .None }
+        return .Help { topic }
+    }
+    if cmd == "-V" || cmd == "--version" {
+        return .Version
+    }
+    if cmd == "inspect" {
+        return parse_inspect(args)?
+    }
+    if cmd == "run" {
+        return parse_run(args)?
+    }
+    if cmd == "chat" {
+        return parse_chat(args)?
+    }
+    if cmd == "bench" {
+        return parse_bench(args)?
+    }
+    if cmd == "serve" {
+        return parse_serve(args)?
+    }
+    fail Error { message: "unknown command '$cmd' (run 'llama.blood --help' for usage)" }
+}
+
+// ============================================================================
+// Help, Version, and Formatting Helpers
+// ============================================================================
+
+/// Returns the version banner string.
+pub fn version_text() -> str {
+    "llama.blood ${llama.core.VERSION}\n"
+}
+
+/// Returns top-level or subcommand usage help text.
+pub fn help_text(topic: Option<str>) -> str {
+    match topic {
+        .Some(t) if t == "inspect" =>
+            "Usage: llama.blood inspect <model.gguf>\n\nInspects a GGUF model via zero-copy mmap and prints its architecture, tokenizer, chat format, and quantization breakdown.\n",
+        .Some(t) if t == "run" =>
+            "Usage: llama.blood run <model.gguf> (-p <prompt> | --stdin) [options]\n\nOptions:\n  -p, --prompt <text>       Prompt text (mutually exclusive with --stdin)\n      --stdin               Read prompt text from stdin\n      --system <text>       Optional system prompt (enables chat template)\n      --chat                Wrap prompt with auto-detected chat template\n  -n, --max-tokens <u64>    Max tokens to generate (default: 256)\n      --temp <f32>          Sampling temperature, 0 = greedy (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --json-schema <json>  Constrain output to a JSON Schema\n      --regex <pattern>     Constrain output to a regular expression\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n      --serial              Run single-core Compute.Serial (default: multi-core)\n      --stats               Print timing and decode heap-allocation telemetry to stderr\n",
+        .Some(t) if t == "chat" =>
+            "Usage: llama.blood chat <model.gguf> [options]\n\nInteractive multi-turn streaming chat preserving the KV cache across turns.\nCommands: /reset clears the session, /exit or EOF quits.\n\nOptions:\n      --system <text>       Optional system prompt\n  -n, --max-tokens <u64>    Max tokens per turn (default: 256)\n      --temp <f32>          Sampling temperature (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n      --serial              Run single-core Compute.Serial\n      --stats               Print per-turn telemetry to stderr\n",
+        .Some(t) if t == "bench" =>
+            "Usage: llama.blood bench <model.gguf> [options]\n\nBenchmarks prefill tok/s, decode tok/s, and decode heap allocations.\n\nOptions:\n      --prompt-len <u64>    Tokens to prefill (default: 64)\n      --gen-len <u64>       Tokens to decode (default: 64)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --serial              Run single-core Compute.Serial (verifies 0 decode allocs)\n",
+        .Some(t) if t == "serve" =>
+            "Usage: llama.blood serve <model.gguf> [options]\n\nStarts an OpenAI-compatible HTTP/1.1 + SSE inference server.\nEndpoints: GET /health, GET /v1/models, POST /v1/chat/completions\n\nOptions:\n      --host <ip>           Bind address (default: 127.0.0.1)\n      --port <u16>          Bind port (default: 8080)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --serial              Run single-core Compute.Serial\n",
+        _ =>
+            "llama.blood ${llama.core.VERSION} — zero-unsafe, zero-allocation-decode GGUF LLM engine\n\nUsage:\n  llama.blood <command> [arguments]\n\nCommands:\n  inspect <model.gguf>                   Inspect GGUF architecture, tokenizer, and quants\n  run     <model.gguf> -p <prompt>       Stream a single completion to stdout\n  chat    <model.gguf>                   Interactive multi-turn streaming chat\n  bench   <model.gguf>                   Benchmark prefill, decode, and heap allocations\n  serve   <model.gguf>                   OpenAI-compatible HTTP/1.1 + SSE server\n\nGlobal options:\n  -h, --help                             Show help (or '<command> --help')\n  -V, --version                          Show version\n",
+    }
+}
+
+/// Formats a [[llama.core.Error]] into a concise diagnostic string.
+pub fn format_core_error(err: llama.core.Error) -> str {
+    match err {
+        .InvalidGguf { status } => "invalid GGUF file ($status)",
+        .UnsupportedArch { arch } => "unsupported model architecture '$arch'",
+        .MissingKey { key } => "missing required GGUF metadata key '$key'",
+        .MissingTensor { name } => "missing required tensor '$name'",
+        .UnsupportedQuant { ggml_type } => "unsupported GGML quantization type $ggml_type",
+        .ShapeMismatch { tensor } => "tensor shape or byte length mismatch for '$tensor'",
+        .ContextFull { max_seq_len } => "context full (max_seq_len=$max_seq_len)",
+        .InvalidToken { id } => "invalid token ID $id",
+        .GrammarError { code } => "grammar constraint error (code=$code)",
+        .InvalidConfig { detail } => "invalid model config: $detail",
+    }
+}
+
+priv fn arch_label(a: llama.core.Arch) -> str {
+    match a {
+        .Llama => "llama",
+        .Qwen2 => "qwen2",
+    }
+}
+
+priv fn rope_label(r: llama.core.RopeStyle) -> str {
+    match r {
+        .Norm => "norm (interleaved)",
+        .NeoX => "neox (split-half)",
+    }
+}
+
+priv fn tok_kind_label(k: llama.core.TokenizerKind) -> str {
+    match k {
+        .Bpe => "BPE",
+        .Spm => "SentencePiece",
+    }
+}
+
+priv fn chat_format_label(f: llama.core.ChatFormat) -> str {
+    match f {
+        .ChatMl => "ChatML",
+        .Llama3 => "Llama3",
+        .Mistral => "Mistral",
+        .Raw => "Raw",
+    }
+}
+
+priv fn ggml_type_label(tag: u32) -> str {
+    match llama.core.QuantType.from_ggml(tag) {
+        .Some(.F32) => "F32",
+        .Some(.F16) => "F16",
+        .Some(.BF16) => "BF16",
+        .Some(.Q4_0) => "Q4_0",
+        .Some(.Q5_0) => "Q5_0",
+        .Some(.Q8_0) => "Q8_0",
+        .Some(.Q4_K) => "Q4_K",
+        .Some(.Q5_K) => "Q5_K",
+        .Some(.Q6_K) => "Q6_K",
+        .None => "type($tag)",
+    }
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    std.text.fmt_f64_fixed(ns.to_f64() / 1_000_000.0, 1)
+}
+
+priv fn fmt_tok_s(tokens: u64, ns: u64) -> str {
+    if tokens == 0 || ns == 0 {
+        return "0.0"
+    }
+    let tps = (tokens.to_f64() * 1_000_000_000.0) / ns.to_f64()
+    std.text.fmt_f64_fixed(tps, 1)
+}
+
+priv fn fmt_mib(bytes: u64) -> str {
+    std.text.fmt_f64_fixed(bytes.to_f64() / (1024.0 * 1024.0), 2)
+}
+
+// ============================================================================
+// Subcommand: inspect
+// ============================================================================
+
+@derive(Copy)
+priv struct QuantBucket {
+    tag: u32,
+    count: u64,
+    bytes: u64,
+}
+
+priv fn run_inspect(opts: InspectOptions)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Error, std.sys.IoError }
+{
+    let mm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.model))?
+    defer { let _ = try std.ReadMap.close(move mm) }
+    let data = mm.view_of()
+
+    let info = gguf.inspect(data, data.len())
+    if !info.is_ok() {
+        fail Error { message: "invalid GGUF file (${info.status})" }
+    }
+    let config = llama.core.ModelConfig.from_gguf(data, 0) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let _weights = llama.core.ModelWeights.from_gguf(data, mut config) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let tokenizer = llama.core.Tokenizer.from_gguf(data) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let chat_fmt = llama.core.ChatFormat.detect(tokenizer)
+
+    let buckets: Vec<QuantBucket> = []
+    let total_tensor_bytes: u64 = 0
+    let it = gguf.TensorIter.new(info)
+    while it.next(data) is .Some(ti) {
+        total_tensor_bytes += ti.byte_len
+        let found = for j in 0..buckets.len() {
+            if buckets[j].tag == ti.elem_type {
+                buckets[j].count += 1
+                buckets[j].bytes += ti.byte_len
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            buckets.push(QuantBucket { tag: ti.elem_type, count: 1, bytes: ti.byte_len })
+        }
+    }
+
+    let tied_str = if config.tied_embeddings { "yes" } else { "no" }
+    let tok_desc = if tokenizer.pre_kind.is_empty() {
+        tok_kind_label(tokenizer.kind)
+    } else {
+        "${tok_kind_label(tokenizer.kind)} (${tokenizer.pre_kind})"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("Model:        ${config.name}\n")
+    out.push_str("File size:    ${fmt_mib(data.len())} MiB (${data.len()} bytes, GGUF v${info.version})\n")
+    out.push_str("Architecture: ${arch_label(config.arch)}\n")
+    out.push_str("RoPE:         ${rope_label(config.rope_style)} (dim=${config.rope_dim}, base=${std.text.fmt_f32_fixed(config.rope_freq_base, 1)})\n")
+    out.push_str("Layers:       ${config.n_layers}\n")
+    out.push_str("Dimensions:   embd=${config.n_embd}, heads=${config.n_heads}, kv_heads=${config.n_kv_heads}, head_dim=${config.head_dim}, ffn=${config.n_ff}\n")
+    out.push_str("Context:      ${config.max_seq_len}\n")
+    out.push_str("Vocab:        ${config.n_vocab} (tied_embeddings=$tied_str)\n")
+    out.push_str("Tokenizer:    $tok_desc\n")
+    out.push_str("Chat format:  ${chat_format_label(chat_fmt)}\n")
+    out.push_str("Tensors:      ${info.tensor_count} (${fmt_mib(total_tensor_bytes)} MiB)\n")
+    for b in buckets {
+        let pct = if total_tensor_bytes > 0 {
+            std.text.fmt_f64_fixed((b.bytes.to_f64() * 100.0) / total_tensor_bytes.to_f64(), 1)
+        } else {
+            "0.0"
+        }
+        out.push_str("  - ${ggml_type_label(b.tag)}: ${b.count} tensors, ${fmt_mib(b.bytes)} MiB ($pct%)\n")
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+// ============================================================================
+// Subcommand: run
+// ============================================================================
+
+/// Reads all bytes from stdin until EOF and decodes as UTF-8 (lossily if needed).
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Streams up to `max_tokens` tokens to stdout, returning `(generated, decode_ns, decode_allocs, ended_with_nl)`.
+priv fn stream_generate(
+    mut sess: llama.core.Session,
+    data: [u8],
+    max_tokens: u64,
+) -> (u64, u64, u64, bool)
+    needs { llama.core.Compute, std.sys.Stdio, std.sys.Clock }
+    fails { Error, std.sys.IoError }
+{
+    let decode_buf = std.bytes.Bytes.with_capacity(64)
+    let generated: u64 = 0
+    let decode_allocs: u64 = 0
+    let ended_nl = false
+    let t0 = std.sys.Clock.now()
+
+    for _ in 0..max_tokens {
+        let a0 = std.perf.heap_allocs()
+        let step_out = sess.step_id(data) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+        decode_allocs += std.perf.heap_allocs() - a0
+
+        match step_out {
+            .Stop { .. } => break,
+            .Emit { id } => {
+                generated += 1
+                decode_buf.clear()
+                sess.tokenizer.decode_token_bytes(id, true, mut decode_buf)
+                let text = sess.decoder.push_bytes(decode_buf.view_of())
+                if !text.is_empty() {
+                    std.sys.Stdio.write_out(text)?
+                    ended_nl = text.byte(text.len() - 1) == '\n'
+                }
+            }
+        }
+    }
+
+    let trailing = sess.decoder.flush()
+    if !trailing.is_empty() {
+        std.sys.Stdio.write_out(trailing)?
+        ended_nl = trailing.byte(trailing.len() - 1) == '\n'
+    }
+
+    let dt = std.sys.Clock.now() - t0
+    (generated, dt, decode_allocs, ended_nl)
+}
+
+priv fn execute_run(
+    mut sess: llama.core.Session,
+    data: [u8],
+    opts: RunOptions,
+    prompt_text: str,
+    load_ns: u64,
+) needs { llama.core.Compute, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let t_pre0 = std.sys.Clock.now()
+    let prompt_toks: u64 = if opts.chat || opts.system is .Some(_) {
+        let msgs: Vec<llama.core.ChatMessage> = []
+        if opts.system is .Some(sys) {
+            msgs.push(llama.core.ChatMessage { role: .System, content: sys.clone() })
+        }
+        msgs.push(llama.core.ChatMessage { role: .User, content: prompt_text.clone() })
+        sess.prefill_chat(data, msgs) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+    } else {
+        sess.prefill_text(data, prompt_text) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+    }
+    let prefill_ns = std.sys.Clock.now() - t_pre0
+
+    let (gen_toks, dec_ns, dec_allocs, ended_nl) = stream_generate(mut sess, data, opts.max_tokens)?
+    if !ended_nl {
+        std.sys.Stdio.write_out("\n")?
+    }
+    if opts.stats {
+        let mode = if opts.serial { "serial" } else { "parallel" }
+        std.sys.Stdio.eprintln(
+            "[stats] load=${fmt_ms(load_ns)} ms | prefill=$prompt_toks tok (${fmt_tok_s(prompt_toks, prefill_ns)} tok/s) | decode=$gen_toks tok (${fmt_tok_s(gen_toks, dec_ns)} tok/s) | decode_allocs=$dec_allocs ($mode)"
+        )
+    }
+}
+
+priv fn run_generate(opts: RunOptions)
+    needs { llama.core.Compute, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { Error, std.sys.IoError }
+{
+    let prompt_text = if opts.read_stdin {
+        read_all_stdin()?
+    } else {
+        opts.prompt.clone() ?? ""
+    }
+
+    let t_load0 = std.sys.Clock.now()
+    let mm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.model))?
+    defer { let _ = try std.ReadMap.close(move mm) }
+    let data = mm.view_of()
+
+    let sess = llama.core.Session.from_gguf(data, opts.ctx, opts.sampler) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    if opts.constraint is .Some(c) {
+        sess.set_constraint(c.kind, c.spec) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+    }
+    let load_ns = std.sys.Clock.now() - t_load0
+
+    execute_run(mut sess, data, opts, prompt_text, load_ns)?
+}
+
+// ============================================================================
+// Subcommand: chat
+// ============================================================================
+
+/// Buffered line reader over `std.sys.Stdio.read_in` that preserves leftover bytes across lines.
+priv struct LineReader {
+    buf: std.bytes.Bytes,
+    pos: u64,
+    eof: bool,
+}
+
+priv fn LineReader.new() -> LineReader {
+    LineReader { buf: std.bytes.Bytes.with_capacity(256), pos: 0, eof: false }
+}
+
+/// Reads the next line (without trailing `\r\n` or `\n`), or returns `.None` at EOF.
+priv fn LineReader.next_line(mut r: LineReader) -> Option<str>
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    loop {
+        let view = r.buf.view_of()
+        let nl = std.bytes.find_byte(view, r.pos, view.len(), '\n')
+        if nl < view.len() {
+            let end = if nl > r.pos && view[nl - 1] == '\r' { nl - 1 } else { nl }
+            let line = std.text.from_utf8_lossy(view[r.pos..end])
+            r.pos = nl + 1
+            if r.pos >= r.buf.len() {
+                r.buf.clear()
+                r.pos = 0
+            }
+            return .Some(move line)
+        }
+        if r.eof {
+            if r.pos < view.len() {
+                let end = if view[view.len() - 1] == '\r' { view.len() - 1 } else { view.len() }
+                let line = std.text.from_utf8_lossy(view[r.pos..end])
+                r.buf.clear()
+                r.pos = 0
+                return .Some(move line)
+            }
+            return .None
+        }
+        let rem = r.buf.len() - r.pos
+        if r.pos >= rem && r.pos > 0 {
+            r.buf.copy_within(0, r.pos, rem)
+            r.buf.truncate(rem)
+            r.pos = 0
+        }
+        let n = std.sys.Stdio.read_in(mut r.buf)?
+        if n == 0 {
+            r.eof = true
+        }
+    }
+}
+
+/// Formats an incremental follow-up user turn so the existing KV cache is reused directly.
+pub fn format_chat_followup(fmt: llama.core.ChatFormat, user_msg: str) -> str {
+    match fmt {
+        .ChatMl => "<|im_end|>\n<|im_start|>user\n${user_msg}<|im_end|>\n<|im_start|>assistant\n",
+        .Llama3 => "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n${user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+        .Mistral => "</s>[INST] ${user_msg} [/INST]",
+        .Raw => "\n${user_msg}\n",
+    }
+}
+
+priv fn execute_chat(
+    mut sess: llama.core.Session,
+    data: [u8],
+    opts: ChatOptions,
+) needs { llama.core.Compute, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    std.sys.Stdio.eprintln(
+        "llama.blood chat — ${sess.config.name} (format=${chat_format_label(sess.chat_format)}, ctx=${sess.config.max_seq_len})"
+    )
+    std.sys.Stdio.eprintln("Commands: /reset to clear context, /exit or Ctrl-D to quit.")
+
+    let reader = LineReader.new()
+    let started = false
+    let turn_seed = opts.sampler.seed
+
+    loop {
+        std.sys.Stdio.write_err_bytes(b"> ")?
+        let .Some(raw_line) = reader.next_line()? else {
+            std.sys.Stdio.eprintln("")
+            break
+        }
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed == "/exit" || trimmed == "/quit" {
+            break
+        }
+        if trimmed == "/reset" {
+            turn_seed += 1
+            sess.reset(turn_seed)
+            started = false
+            std.sys.Stdio.eprintln("[session reset]")
+            continue
+        }
+
+        let t_pre0 = std.sys.Clock.now()
+        let prefill_res = if !started {
+            let msgs: Vec<llama.core.ChatMessage> = []
+            if opts.system is .Some(sys) {
+                msgs.push(llama.core.ChatMessage { role: .System, content: sys.clone() })
+            }
+            msgs.push(llama.core.ChatMessage { role: .User, content: raw_line.clone() })
+            try sess.prefill_chat(data, msgs)
+        } else {
+            let followup = format_chat_followup(sess.chat_format, raw_line)
+            try sess.prefill_text(data, followup)
+        }
+
+        let prompt_toks: u64 = match prefill_res {
+            .Ok(n) => {
+                started = true
+                n
+            }
+            .Err(.ContextFull { max_seq_len }) => {
+                std.sys.Stdio.eprintln("[context full ($max_seq_len tokens) — type /reset to start a new session]")
+                continue
+            }
+            .Err(e) => fail Error { message: format_core_error(e) }
+        }
+        let prefill_ns = std.sys.Clock.now() - t_pre0
+
+        let (gen_toks, dec_ns, dec_allocs, ended_nl) = stream_generate(mut sess, data, opts.max_tokens)?
+        if !ended_nl {
+            std.sys.Stdio.write_out("\n")?
+        }
+        if opts.stats {
+            std.sys.Stdio.eprintln(
+                "[turn] ctx=${sess.pos}/${sess.config.max_seq_len} | prefill=$prompt_toks tok (${fmt_tok_s(prompt_toks, prefill_ns)} tok/s) | decode=$gen_toks tok (${fmt_tok_s(gen_toks, dec_ns)} tok/s) | allocs=$dec_allocs"
+            )
+        }
+    }
+}
+
+priv fn run_chat(opts: ChatOptions)
+    needs { llama.core.Compute, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { Error, std.sys.IoError }
+{
+    let mm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.model))?
+    defer { let _ = try std.ReadMap.close(move mm) }
+    let data = mm.view_of()
+
+    let sess = llama.core.Session.from_gguf(data, opts.ctx, opts.sampler) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    execute_chat(mut sess, data, opts)?
+}
+
+// ============================================================================
+// Subcommand: bench
+// ============================================================================
+
+/// Builds a deterministic non-stop token sequence of length `n` for repeatable prefill benchmarks.
+priv fn build_bench_tokens(sess: llama.core.Session, n: u64) -> Vec<u32> {
+    let seed_toks = sess.tokenizer.encode(
+        "The quick brown fox jumps over the lazy dog while exploring neural language modeling and systems performance. ",
+        .{ add_bos: false, parse_special: false },
+    )
+    let usable: Vec<u32> = []
+    for t in seed_toks {
+        if !sess.tokenizer.is_stop_token(t) {
+            usable.push(t)
+        }
+    }
+    if usable.is_empty() {
+        let fallback: u32 = 0
+        for id in 0..sess.config.n_vocab {
+            let u = id.to_u32()
+            if !sess.tokenizer.is_stop_token(u) {
+                fallback = u
+                break
+            }
+        }
+        usable.push(fallback)
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(usable[i % usable.len()])
+    }
+    out
+}
+
+priv fn execute_bench(
+    mut sess: llama.core.Session,
+    data: [u8],
+    opts: BenchOptions,
+    load_ns: u64,
+) needs { llama.core.Compute, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if opts.prompt_len + opts.gen_len > sess.config.max_seq_len {
+        fail Error {
+            message: "prompt_len (${opts.prompt_len}) + gen_len (${opts.gen_len}) exceeds ctx (${sess.config.max_seq_len})"
+        }
+    }
+
+    let prompt_ids = build_bench_tokens(sess, opts.prompt_len)
+
+    // Brief 1-token warmup so lazy page faults do not skew prefill/decode throughput.
+    let warm: [u32; 1] = [prompt_ids[0]]
+    let _ = sess.prefill_tokens(data, warm) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    sess.reset(42)
+
+    let t_pre0 = std.sys.Clock.now()
+    let pre_n = sess.prefill_tokens(data, prompt_ids) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let pre_ns = std.sys.Clock.now() - t_pre0
+
+    let t_dec0 = std.sys.Clock.now()
+    let allocs_before = std.perf.heap_allocs()
+    let gen_n: u64 = 0
+    for _ in 0..opts.gen_len {
+        match sess.step_id(data) catch {
+            e => fail Error { message: format_core_error(e) }
+        } {
+            .Emit { .. } => gen_n += 1,
+            .Stop { .. } => break,
+        }
+    }
+    let decode_allocs = std.perf.heap_allocs() - allocs_before
+    let dec_ns = std.sys.Clock.now() - t_dec0
+
+    let mode = if opts.serial { "serial" } else { "parallel" }
+    let alloc_note = if opts.serial && decode_allocs == 0 {
+        "0 (zero-alloc verified)"
+    } else {
+        "$decode_allocs"
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("llama.blood bench — ${sess.config.name}\n")
+    out.push_str("------------------------------------------------------------\n")
+    out.push_str("arch          : ${arch_label(sess.config.arch)}\n")
+    out.push_str("compute       : $mode\n")
+    out.push_str("file_size     : ${fmt_mib(data.len())} MiB\n")
+    out.push_str("ctx           : ${sess.config.max_seq_len}\n")
+    out.push_str("load_ms       : ${fmt_ms(load_ns)} ms\n")
+    out.push_str("prefill       : $pre_n tok in ${fmt_ms(pre_ns)} ms (${fmt_tok_s(pre_n, pre_ns)} tok/s)\n")
+    out.push_str("decode        : $gen_n tok in ${fmt_ms(dec_ns)} ms (${fmt_tok_s(gen_n, dec_ns)} tok/s)\n")
+    out.push_str("decode_allocs : $alloc_note\n")
+    out.push_str("------------------------------------------------------------\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
+priv fn run_bench(opts: BenchOptions)
+    needs { llama.core.Compute, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { Error, std.sys.IoError }
+{
+    let t0 = std.sys.Clock.now()
+    let mm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.model))?
+    defer { let _ = try std.ReadMap.close(move mm) }
+    let data = mm.view_of()
+
+    let sess = llama.core.Session.from_gguf(data, opts.ctx, llama.core.SamplerConfig.greedy()) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let load_ns = std.sys.Clock.now() - t0
+
+    execute_bench(mut sess, data, opts, load_ns)?
+}
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+
+/// Program entry point for `llama.blood`.
+pub fn main() -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals }
+{
+    try {
+        let args = std.os.args()
+        match parse_cli(args)? {
+            .Help { topic } => std.sys.Stdio.write_out(help_text(topic))?,
+            .Version => std.sys.Stdio.write_out(version_text())?,
+            .Inspect(opts) => run_inspect(opts)?,
+            .Run(opts) => {
+                if opts.serial {
+                    provide { llama.core.Compute.Serial } { run_generate(opts)? }
+                } else {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_generate(opts)? }
+                }
+            }
+            .Chat(opts) => {
+                if opts.serial {
+                    provide { llama.core.Compute.Serial } { run_chat(opts)? }
+                } else {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_chat(opts)? }
+                }
+            }
+            .Bench(opts) => {
+                if opts.serial {
+                    provide { llama.core.Compute.Serial } { run_bench(opts)? }
+                } else {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_bench(opts)? }
+                }
+            }
+            .Serve(opts) => {
+                if opts.serial {
+                    provide { llama.core.Compute.Serial } { run_serve(opts)? }
+                } else {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_serve(opts)? }
+                }
+            }
+        }
+        0
+    } catch {
+        Error { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            2
+        }
+        err => {
+            std.sys.Stdio.eprintln("io error: $err")
+            1
+        }
+    }
+}

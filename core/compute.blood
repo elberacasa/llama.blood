@@ -1,0 +1,286 @@
+// Kernel: compute.blood uses std.simd.f32x4/f16x4 FMA for norms, attention, and residual ops, and std.tasks.par_for_chunks_mut work-stealing for multi-core quantized GEMV.
+// Reference: core/transformer_tests.blood#ref_forward_token
+// Test: core/transformer_tests.blood#transformer forward pass matches scalar f64 reference across Llama and Qwen2
+/// Typed-effect tensor compute service (`service Compute`) and zero-allocation SIMD primitives.
+///
+/// The transformer forward pass declares `needs { Compute }` and never mentions threads,
+/// OS handles, or target architecture. Callers choose execution strategy at the root:
+/// - `provide { Compute.Serial }` — single-core SIMD (native, VM, and freestanding `wasm32`)
+/// - `provide { std.tasks.PoolTasks, Compute.Parallel }` — multi-core work-stealing SIMD
+namespace llama.core
+
+/// Minimum matrix work (`rows * cols`) before `Compute.Parallel` fans out across worker threads.
+/// Below ~640K elements, our 4-row SIMD kernel finishes faster inline than a thread-pool barrier.
+priv const PAR_MIN_WORK: u64 = 655_360
+
+/// Hardware-agnostic matrix-vector service swapped via Blood typed effects.
+pub service Compute {
+    /// Computes `out[r] = dot(W[r], x)` for `r in 0..w.rows`.
+    /// When `needs_q8_act(w.quant)` is true, callers pre-quantize `x` into `x_q8` once.
+    fn matvec(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf)
+}
+
+/// Zero-overhead single-core SIMD layer (runs identically on native CPU, VM, and `wasm32`).
+pub layer Compute.Serial: Compute {
+    fn matvec(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf) {
+        matvec_serial(mut out, w, data, x_f32, x_q8)
+    }
+}
+
+/// Multi-core work-stealing SIMD layer backed by `std.tasks.Tasks`.
+///
+/// Splits output rows into ~4 chunks per worker so heterogeneous cores (e.g. Apple Silicon
+/// P-cores and E-cores) balance dynamically without contention.
+pub layer Compute.Parallel: Compute needs { std.tasks.Tasks } {
+    fn matvec(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf) {
+        let rows = w.rows
+        let cols = w.cols
+        let workers = std.tasks.Tasks.width()
+        if rows < 32 || rows * cols < PAR_MIN_WORK || workers <= 1 {
+            matvec_serial(mut out, w, data, x_f32, x_q8)
+            return
+        }
+        let target_chunks = workers * 2
+        let raw_chunk = (rows + target_chunks - 1) / target_chunks
+        let aligned = ((raw_chunk + 3) / 4) * 4
+        let chunk_len = if aligned < 16 { 16 } else { aligned }
+        let w_bytes = w.bytes(data)
+        let row_b = w.quant.row_bytes(cols)
+        let quant = w.quant
+        std.tasks.par_for_chunks_mut(mut out[0..rows], chunk_len) { chunk_idx, mut chunk =>
+            matvec_chunk(quant, w_bytes, chunk_idx * chunk_len, row_b, cols, x_f32, x_q8, mut chunk)
+        }
+    }
+}
+
+/// Serial quantized matrix-vector product: `out[r] = dot(W[r], x)` (zero heap allocations).
+@inline
+pub fn matvec_serial(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf) {
+    let w_bytes = w.bytes(data)
+    let row_b = w.quant.row_bytes(w.cols)
+    matvec_chunk(w.quant, w_bytes, 0, row_b, w.cols, x_f32, x_q8, mut out[0..w.rows])
+}
+
+/// Quantizes `x` into `q8` iff `quant` uses integer `SDOT` kernels.
+@inline
+pub fn quantize_for_weight(x: [f32], quant: QuantType, mut q8: Q8ActBuf) {
+    if needs_q8_act(quant) {
+        quantize_row_q8_0(x, mut q8)
+    }
+}
+
+/// Reads element `i` of a 1D `F32`, `F16`, or `BF16` tensor without allocating.
+@inline
+priv fn read_1d_f32(bytes: [u8], quant: QuantType, i: u64) -> f32 {
+    match quant {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)),
+        .F16 => f16_to_f32(std.bytes.load_u16_le(bytes, i * 2)),
+        .BF16 => bf16_to_f32(std.bytes.load_u16_le(bytes, i * 2)),
+        _ => 0.0,
+    }
+}
+
+/// RMS normalization: `out[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)` (zero allocations).
+pub fn rms_norm(mut out: [f32], x: [f32], weight: TensorSpan, data: [u8], eps: f32) {
+    let n = x.len()
+    let ss = dot_f32(x, x) / n.to_f32()
+    let inv_rms = 1.0 / (ss + eps).sqrt()
+    let wb = weight.bytes(data)
+    if weight.quant == .F32 {
+        let v_scale = std.simd.f32x4.splat(inv_rms)
+        let i: u64 = 0
+        while i + 4 <= n {
+            let vx = std.simd.f32x4.load_slice(x, i)
+            let vw = std.simd.f32x4.load(wb, i * 4)
+            std.simd.f32x4.store_slice(vx * v_scale * vw, mut out, i)
+            i += 4
+        }
+        while i < n {
+            out[i] = x[i] * inv_rms * read_1d_f32(wb, .F32, i)
+            i += 1
+        }
+        return
+    }
+    for i in 0..n {
+        out[i] = x[i] * inv_rms * read_1d_f32(wb, weight.quant, i)
+    }
+}
+
+/// Adds a 1D bias tensor in place: `dst[i] += bias[i]` (used by Qwen2 QKV projections).
+pub fn add_bias_inplace(mut dst: [f32], bias: TensorSpan, data: [u8]) {
+    let n = dst.len()
+    let bb = bias.bytes(data)
+    if bias.quant == .F32 {
+        let i: u64 = 0
+        while i + 4 <= n {
+            let vd = std.simd.f32x4.load_slice(dst, i)
+            let vb = std.simd.f32x4.load(bb, i * 4)
+            std.simd.f32x4.store_slice(vd + vb, mut dst, i)
+            i += 4
+        }
+        while i < n {
+            dst[i] = dst[i] + read_1d_f32(bb, .F32, i)
+            i += 1
+        }
+        return
+    }
+    for i in 0..n {
+        dst[i] = dst[i] + read_1d_f32(bb, bias.quant, i)
+    }
+}
+
+/// Residual vector addition: `dst[i] += src[i]` using `f32x4` SIMD (zero allocations).
+pub fn residual_add(mut dst: [f32], src: [f32]) {
+    let n = dst.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let vd = std.simd.f32x4.load_slice(dst, i)
+        let vs = std.simd.f32x4.load_slice(src, i)
+        std.simd.f32x4.store_slice(vd + vs, mut dst, i)
+        i += 4
+    }
+    while i < n {
+        dst[i] = dst[i] + src[i]
+        i += 1
+    }
+}
+
+/// Applies rotary position embeddings in place across `n_heads` heads (zero allocations).
+pub fn apply_rope(
+    mut vec: [f32],
+    n_heads: u64,
+    head_dim: u64,
+    rope_dim: u64,
+    style: RopeStyle,
+    cos_row: [f32],
+    sin_row: [f32],
+) {
+    let half = rope_dim / 2
+    match style {
+        .Norm => {
+            for h in 0..n_heads {
+                let base = h * head_dim
+                for i in 0..half {
+                    let c = cos_row[i]
+                    let s = sin_row[i]
+                    let p0 = base + i * 2
+                    let x0 = vec[p0]
+                    let x1 = vec[p0 + 1]
+                    vec[p0] = x0 * c - x1 * s
+                    vec[p0 + 1] = x0 * s + x1 * c
+                }
+            }
+        }
+        .NeoX => {
+            for h in 0..n_heads {
+                let base = h * head_dim
+                for i in 0..half {
+                    let c = cos_row[i]
+                    let s = sin_row[i]
+                    let p0 = base + i
+                    let p1 = base + i + half
+                    let x0 = vec[p0]
+                    let x1 = vec[p1]
+                    vec[p0] = x0 * c - x1 * s
+                    vec[p1] = x0 * s + x1 * c
+                }
+            }
+        }
+    }
+}
+
+/// Numerically stable in-place softmax over `xs` (zero allocations).
+pub fn softmax_inplace(mut xs: [f32]) {
+    let n = xs.len()
+    if n == 0 { return }
+    let max_v = xs[0]
+    for i in 1..n {
+        if xs[i] > max_v { max_v = xs[i] }
+    }
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let e = (xs[i] - max_v).exp()
+        xs[i] = e
+        sum += e
+    }
+    if sum > 0.0 {
+        let inv = 1.0 / sum
+        let v_inv = std.simd.f32x4.splat(inv)
+        let i: u64 = 0
+        while i + 4 <= n {
+            let v = std.simd.f32x4.load_slice(xs, i)
+            std.simd.f32x4.store_slice(v * v_inv, mut xs, i)
+            i += 4
+        }
+        while i < n {
+            xs[i] = xs[i] * inv
+            i += 1
+        }
+    }
+}
+
+/// Fused SwiGLU activation: `gate[i] = silu(gate[i]) * up[i]` (zero allocations).
+pub fn swiglu_inplace(mut gate: [f32], up: [f32]) {
+    let n = gate.len()
+    for i in 0..n {
+        let g = gate[i]
+        let silu = g / (1.0 + (-g).exp())
+        gate[i] = silu * up[i]
+    }
+}
+
+/// Dot product of an `f32` query head against an `f16` cached key head (`f16x4` -> `f32x4` FMA).
+@inline
+pub fn dot_f32_f16(q: [f32], k: [f16]) -> f32 {
+    let n = q.len()
+    let acc0 = std.simd.f32x4.splat(0.0)
+    let acc1 = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let q0 = std.simd.f32x4.load_slice(q, i)
+        let k0 = std.simd.f32x4.from_array([
+            k[i].to_f32(), k[i + 1].to_f32(), k[i + 2].to_f32(), k[i + 3].to_f32(),
+        ])
+        acc0 = std.simd.f32x4.fma(q0, k0, acc0)
+        let q1 = std.simd.f32x4.load_slice(q, i + 4)
+        let k1 = std.simd.f32x4.from_array([
+            k[i + 4].to_f32(), k[i + 5].to_f32(), k[i + 6].to_f32(), k[i + 7].to_f32(),
+        ])
+        acc1 = std.simd.f32x4.fma(q1, k1, acc1)
+        i += 8
+    }
+    while i + 4 <= n {
+        let q0 = std.simd.f32x4.load_slice(q, i)
+        let k0 = std.simd.f32x4.from_array([
+            k[i].to_f32(), k[i + 1].to_f32(), k[i + 2].to_f32(), k[i + 3].to_f32(),
+        ])
+        acc0 = std.simd.f32x4.fma(q0, k0, acc0)
+        i += 4
+    }
+    let sum = std.simd.f32x4.reduce_add(acc0 + acc1)
+    while i < n {
+        sum += q[i] * k[i].to_f32()
+        i += 1
+    }
+    sum
+}
+
+/// Fused scaled accumulation: `out[i] += weight * v[i]` from an `f16` value head (`f32x4` FMA).
+@inline
+pub fn axpy_f16(mut out: [f32], weight: f32, v: [f16]) {
+    let n = out.len()
+    let vw = std.simd.f32x4.splat(weight)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let vo = std.simd.f32x4.load_slice(out, i)
+        let vv = std.simd.f32x4.from_array([
+            v[i].to_f32(), v[i + 1].to_f32(), v[i + 2].to_f32(), v[i + 3].to_f32(),
+        ])
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vw, vv, vo), mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] = out[i] + weight * v[i].to_f32()
+        i += 1
+    }
+}
