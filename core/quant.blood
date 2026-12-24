@@ -104,6 +104,40 @@ pub fn Q8ActBuf.new(max_cols: u64) -> Q8ActBuf {
     }
 }
 
+/// Quantizes one 32-element slice into `Q8_0` using `f32x4`/`i32x4` SIMD, returning `(scale, bsum)`.
+@inline
+@overflow(wrap)
+priv fn quantize_q8_0_block32(xb: [f32], mut qb: [i8]) -> (f32, i32) {
+    let v_max0 = std.simd.f32x4.splat(0.0)
+    let v_max1 = std.simd.f32x4.splat(0.0)
+    for g in 0..4u64 {
+        let o = g * 8
+        v_max0 = std.simd.f32x4.max(v_max0, std.simd.f32x4.load_slice(xb, o).abs())
+        v_max1 = std.simd.f32x4.max(v_max1, std.simd.f32x4.load_slice(xb, o + 4).abs())
+    }
+    let amax = std.simd.f32x4.max(v_max0, v_max1).reduce_max()
+    let d = amax / 127.0
+    let inv_d: f32 = if d != 0.0 { 1.0 / d } else { 0.0 }
+    let v_inv_d = std.simd.f32x4.splat(inv_d)
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let v_half = std.simd.f32x4.splat(0.5)
+    let v_neg_half = std.simd.f32x4.splat(-0.5)
+    let bsum_v = std.simd.i32x4.splat(0)
+    for g in 0..8u64 {
+        let o = g * 4
+        let scaled = std.simd.f32x4.load_slice(xb, o) * v_inv_d
+        let adj = std.simd.f32x4.select(scaled >= v_zero, v_half, v_neg_half)
+        let qi = std.simd.i32x4.clamp((scaled + adj).to_i32(), -127i32, 127i32)
+        bsum_v = std.simd.i32x4.wrapping_add(bsum_v, qi)
+        let a = qi.to_array()
+        qb[o] = a[0].to_i8()
+        qb[o + 1] = a[1].to_i8()
+        qb[o + 2] = a[2].to_i8()
+        qb[o + 3] = a[3].to_i8()
+    }
+    (d, bsum_v.reduce_add())
+}
+
 /// Quantizes `x` into pre-allocated `Q8_0` destination slices with zero heap allocations.
 @overflow(wrap)
 priv fn quantize_q8_0_into(x: [f32], mut qs: [i8], mut scales: [f32], mut bsums: [i32]) {
@@ -114,19 +148,7 @@ priv fn quantize_q8_0_into(x: [f32], mut qs: [i8], mut scales: [f32], mut bsums:
     }
     for b in 0..full_blocks {
         let base = b * 32
-        let amax: f32 = 0.0
-        for j in 0..32 {
-            let v = x[base + j].abs()
-            if v > amax { amax = v }
-        }
-        let d = amax / 127.0
-        let inv_d: f32 = if d != 0.0 { 1.0 / d } else { 0.0 }
-        let bsum: i32 = 0
-        for j in 0..32 {
-            let q_i = std.num.clamp((x[base + j] * inv_d).round().to_i32(), -127i32, 127i32)
-            qs[base + j] = q_i.to_i8()
-            bsum += q_i
-        }
+        let (d, bsum) = quantize_q8_0_block32(x[base..base + 32], mut qs[base..base + 32])
         scales[b] = d
         bsums[b] = bsum
     }
@@ -199,6 +221,29 @@ pub fn quantize_batch_q8_0(x_batch: [f32], batch: u64, cols: u64, mut dst: Q8Act
     dst.cols = cols
 }
 
+/// Quantizes one 32-element `Q8_K` sub-block using `f32x4`/`i32x4` SIMD, returning its `bsum`.
+@inline
+@overflow(wrap)
+priv fn quantize_q8_k_sub32(xb: [f32], v_iscale: simd<f32, 4>, mut qb: [i8]) -> i32 {
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let v_half = std.simd.f32x4.splat(0.5)
+    let v_neg_half = std.simd.f32x4.splat(-0.5)
+    let bsum_v = std.simd.i32x4.splat(0)
+    for g in 0..8u64 {
+        let o = g * 4
+        let scaled = std.simd.f32x4.load_slice(xb, o) * v_iscale
+        let adj = std.simd.f32x4.select(scaled >= v_zero, v_half, v_neg_half)
+        let qi = std.simd.i32x4.clamp((scaled + adj).to_i32(), -128i32, 127i32)
+        bsum_v = std.simd.i32x4.wrapping_add(bsum_v, qi)
+        let a = qi.to_array()
+        qb[o] = a[0].to_i8()
+        qb[o + 1] = a[1].to_i8()
+        qb[o + 2] = a[2].to_i8()
+        qb[o + 3] = a[3].to_i8()
+    }
+    bsum_v.reduce_add()
+}
+
 /// Quantizes `x` into pre-allocated 256-element `Q8_K` destination slices with zero allocations.
 /// Matches `llama.cpp`'s `quantize_row_q8_K_ref` signed-max scaling (`iscale = -127 / max_v`).
 @overflow(wrap)
@@ -210,16 +255,24 @@ priv fn quantize_q8_k_into(x: [f32], mut k_qs: [i8], mut k_scales: [f32], mut k_
     }
     for sb in 0..full_sbs {
         let base = sb * 256
-        let amax: f32 = 0.0
-        let max_v: f32 = 0.0
-        for j in 0..256 {
-            let v = x[base + j]
-            let av = v.abs()
-            if av > amax {
-                amax = av
-                max_v = v
-            }
+        let xs = x[base..base + 256]
+        let v_max0 = std.simd.f32x4.splat(0.0)
+        let v_max1 = std.simd.f32x4.splat(0.0)
+        let v_min0 = std.simd.f32x4.splat(0.0)
+        let v_min1 = std.simd.f32x4.splat(0.0)
+        for g in 0..32u64 {
+            let o = g * 8
+            let v0 = std.simd.f32x4.load_slice(xs, o)
+            let v1 = std.simd.f32x4.load_slice(xs, o + 4)
+            v_max0 = std.simd.f32x4.max(v_max0, v0)
+            v_max1 = std.simd.f32x4.max(v_max1, v1)
+            v_min0 = std.simd.f32x4.min(v_min0, v0)
+            v_min1 = std.simd.f32x4.min(v_min1, v1)
         }
+        let hi = std.simd.f32x4.max(v_max0, v_max1).reduce_max()
+        let lo = std.simd.f32x4.min(v_min0, v_min1).reduce_min()
+        let max_v: f32 = if -lo > hi { lo } else { hi }
+        let amax = max_v.abs()
         if amax == 0.0 {
             k_scales[sb] = 0.0
             for j in 0..256 { k_qs[base + j] = 0i8 }
@@ -227,15 +280,14 @@ priv fn quantize_q8_k_into(x: [f32], mut k_qs: [i8], mut k_scales: [f32], mut k_
         } else {
             let iscale = -127.0f32 / max_v
             k_scales[sb] = 1.0f32 / iscale
-            for k in 0..8 {
+            let v_iscale = std.simd.f32x4.splat(iscale)
+            for k in 0..8u64 {
                 let k_base = base + k * 32
-                let bsum: i32 = 0
-                for j in 0..32 {
-                    let q_i = std.num.clamp((x[k_base + j] * iscale).round().to_i32(), -128i32, 127i32)
-                    k_qs[k_base + j] = q_i.to_i8()
-                    bsum += q_i
-                }
-                k_bsums[sb * 8 + k] = bsum
+                k_bsums[sb * 8 + k] = quantize_q8_k_sub32(
+                    x[k_base..k_base + 32],
+                    v_iscale,
+                    mut k_qs[k_base..k_base + 32],
+                )
             }
         }
     }
@@ -4124,7 +4176,7 @@ pub fn gemm_chunk(
         if rem >= 8 {
             gemm_chunk_8(quant, w_bytes, row0, n_rows, row_b, cols, x_f32, x_q8, t0, batch, mut out)
             t0 += 8
-        } else if rem == 4 {
+        } else if rem >= 4 {
             gemm_chunk_4(quant, w_bytes, row0, n_rows, row_b, cols, x_f32, x_q8, t0, batch, mut out)
             t0 += 4
         } else {

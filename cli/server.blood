@@ -29,7 +29,7 @@ pub struct ApiError {
     pub message: str,
 }
 
-/// Prompt-cache reuse and token throughput timings emitted on `/v1/chat/completions`.
+/// Prompt-cache reuse, sparse `lm_head`, and token throughput timings emitted on `/v1/chat/completions`.
 @derive(Copy, Eq, Show)
 pub struct CompletionTimings {
     pub cache_n: u64 = 0,
@@ -39,6 +39,7 @@ pub struct CompletionTimings {
     pub predicted_n: u64 = 0,
     pub predicted_ms: f64 = 0.0,
     pub predicted_per_second: f64 = 0.0,
+    pub lm_head_skip_pct: f64 = 0.0,
 }
 
 /// Computes how many leading KV-cache entries from `cached` can be reused for `next`.
@@ -343,6 +344,7 @@ pub fn format_completion_json(
     w.field_u64("predicted_n", timings.predicted_n)
     w.field_f64("predicted_ms", timings.predicted_ms)
     w.field_f64("predicted_per_second", timings.predicted_per_second)
+    w.field_f64("lm_head_skip_pct", timings.lm_head_skip_pct)
     w.end_object()
     w.end_object()
     w.finish()
@@ -664,6 +666,12 @@ priv fn handle_chat_completions(
             out.push_str(trailing)
         }
         update_cached_tokens(mut cached_tokens, prompt_ids, gen_ids, sess.pos)
+        let total_lm = sess.lm_head_rows_computed + sess.lm_head_rows_skipped
+        let skip_pct = if total_lm > 0 {
+            (sess.lm_head_rows_skipped.to_f64() * 100.0) / total_lm.to_f64()
+        } else {
+            0.0
+        }
         let timings = CompletionTimings {
             cache_n: keep,
             prompt_n: eval_prompt_tokens,
@@ -672,6 +680,7 @@ priv fn handle_chat_completions(
             predicted_n: completion_tokens,
             predicted_ms: ns_to_ms(decode_ns),
             predicted_per_second: tokens_per_second(completion_tokens, decode_ns),
+            lm_head_skip_pct: skip_pct,
         }
         let content = std.text.from_utf8_lossy(out.view_of())
         let payload = format_completion_json(

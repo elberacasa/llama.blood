@@ -1161,6 +1161,30 @@ priv fn schema_step_byte(sc: SchemaGrammar, mut st: SchemaState, b: u8) -> bool 
     }
 }
 
+/// Returns `true` when the PDA is inside a JSON string body (`PH_STR` + `STR_BODY`), where any
+/// token whose bytes stay inside `step_json_str_byte` without `STR_ERR`/`STR_DONE` is valid in O(1).
+@inline
+priv fn schema_in_plain_str_body(cur: SchemaState) -> bool {
+    if cur.depth == 0 {
+        return false
+    }
+    let top = cur.frames[cur.depth.to_u64() - 1]
+    top.phase == PH_STR && top.sub == STR_BODY
+}
+
+/// Returns `true` when `bytes` (starting from `STR_BODY`) never trigger `STR_ERR` or `STR_DONE`.
+priv fn is_plain_json_str_token(bytes: [u8]) -> bool {
+    if bytes.is_empty() { return false }
+    let sub: u8 = STR_BODY
+    for b in bytes {
+        sub = step_json_str_byte(sub, b)
+        if sub == STR_ERR || sub == STR_DONE {
+            return false
+        }
+    }
+    true
+}
+
 /// Advances `tmp` from `cur` over `bytes`, returning `true` if every byte is accepted.
 @inline
 priv fn schema_step_bytes(

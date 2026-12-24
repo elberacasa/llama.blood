@@ -42,6 +42,11 @@
           <span>DECODE</span>
           <strong id="hud-decode">-- tok/s</strong>
         </div>
+        <div id="hud-sparse" class="hud-pill verified hidden" title="Grammar-guided sparse lm_head: fraction of vocabulary matrix rows skipped">
+          <span class="mini-dot"></span>
+          <span>SPARSE</span>
+          <strong id="hud-sparse-val">--</strong>
+        </div>
         <div class="hud-pill kv-pill" title="KV cache token position / context limit">
           <span>KV</span>
           <strong id="hud-kv">0 / --</strong>
@@ -482,6 +487,8 @@
     const hudWasmSize = $('hud-wasm-size');
     const hudPrefill = $('hud-prefill');
     const hudDecode = $('hud-decode');
+    const hudSparse = $('hud-sparse');
+    const hudSparseVal = $('hud-sparse-val');
     const hudKv = $('hud-kv');
     const hudKvBar = $('hud-kv-bar');
 
@@ -674,17 +681,22 @@
 
     function updateStageModeLabel() {
       if (mode === 'json') {
-        stageModeLabel.textContent = 'JSON Schema · Zero-Alloc PDA Masking';
+        stageModeLabel.textContent = 'JSON Schema · Sparse lm_head + Zero-Alloc PDA';
         constraintBadge.textContent = 'JSON';
         constraintBadge.className = 'badge crimson';
+        hudSparse.classList.remove('hidden');
+        hudSparseVal.textContent = 'ready';
       } else if (mode === 'regex') {
-        stageModeLabel.textContent = 'Regex · Bitset NFA Masking';
+        stageModeLabel.textContent = 'Regex · Sparse lm_head + Bitset NFA';
         constraintBadge.textContent = 'REGEX';
         constraintBadge.className = 'badge crimson';
+        hudSparse.classList.remove('hidden');
+        hudSparseVal.textContent = 'ready';
       } else {
         stageModeLabel.textContent = 'Free Chat · Multi-turn KV Cache';
         constraintBadge.textContent = 'OFF';
         constraintBadge.className = 'badge';
+        hudSparse.classList.add('hidden');
       }
     }
 
@@ -970,6 +982,10 @@
         case 'token': {
           const st = turns.get(msg.turnId);
           hudDecode.textContent = `${msg.decodeTokPerSec.toFixed(1)} tok/s`;
+          if (msg.sparseSkipPct > 0) {
+            hudSparse.classList.remove('hidden');
+            hudSparseVal.textContent = `${msg.sparseSkipPct.toFixed(1)}% skip (${msg.allowedTokens} tok)`;
+          }
           updateKvHud(msg.pos, msg.ctx);
           if (st) {
             st.text += msg.text;
@@ -977,7 +993,8 @@
             const cur = document.createElement('span');
             cur.className = 'stream-cursor';
             st.body.appendChild(cur);
-            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s)`;
+            const sparseNote = msg.sparseSkipPct > 0 ? ` · sparse ${msg.sparseSkipPct.toFixed(1)}% skip` : '';
+            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s)${sparseNote}`;
             scrollBottom();
           }
           break;
@@ -989,6 +1006,10 @@
           updateKvHud(msg.pos, msg.ctx);
           if (msg.decodeTokPerSec > 0) {
             hudDecode.textContent = `${msg.decodeTokPerSec.toFixed(1)} tok/s`;
+          }
+          if (msg.sparseSkipPct > 0) {
+            hudSparse.classList.remove('hidden');
+            hudSparseVal.textContent = `${msg.sparseSkipPct.toFixed(1)}% skip`;
           }
           if (st) {
             if (msg.reason === 'error' && msg.errorMessage) {
@@ -1019,7 +1040,8 @@
               msg.reason === 'max_tokens' ? 'Max tokens' :
               msg.reason === 'context_full' ? 'Context full' : 'Error';
 
-            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s) · ${stopLabel} · seed ${st.seed}`;
+            const sparseNote = msg.sparseSkipPct > 0 ? ` · sparse ${msg.sparseSkipPct.toFixed(1)}% lm_head skipped` : '';
+            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s)${sparseNote} · ${stopLabel} · seed ${st.seed}`;
 
             if (st.text) {
               const copyBtn = document.createElement('button');

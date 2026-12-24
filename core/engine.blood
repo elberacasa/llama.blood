@@ -39,7 +39,11 @@ pub struct Session {
     pub pos: u64,
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
+    pub lm_head_rows_computed: u64,
+    pub lm_head_rows_skipped: u64,
+    pub last_allowed_tokens: u64,
     priv pending_token: Option<u32>,
+    priv hidden_ready: bool,
     priv decode_buf: std.bytes.Bytes,
     priv batch_scratch: Option<BatchScratch>,
 }
@@ -57,6 +61,7 @@ pub fn Session.from_gguf(
     let kv = KvCache.new(config)
     let state = ScratchState.new(config, data, weights.rope_freqs)
     let sampler = Sampler.new(config.n_vocab, sampler_cfg)
+    let n_vocab = config.n_vocab
     Session {
         config,
         weights,
@@ -70,7 +75,11 @@ pub fn Session.from_gguf(
         pos: 0,
         prompt_tokens: 0,
         generated_tokens: 0,
+        lm_head_rows_computed: 0,
+        lm_head_rows_skipped: 0,
+        last_allowed_tokens: n_vocab,
         pending_token: .None,
+        hidden_ready: false,
         decode_buf: std.bytes.Bytes.with_capacity(64),
         batch_scratch: .None,
     }
@@ -90,7 +99,11 @@ pub fn Session.reset(mut sess: Session, seed: u64) {
     sess.pos = 0
     sess.prompt_tokens = 0
     sess.generated_tokens = 0
+    sess.lm_head_rows_computed = 0
+    sess.lm_head_rows_skipped = 0
+    sess.last_allowed_tokens = sess.config.n_vocab
     sess.pending_token = .None
+    sess.hidden_ready = false
 }
 
 /// Rewinds the session to `keep_pos` while preserving existing KV cache entries `0..keep_pos`.
@@ -111,7 +124,11 @@ pub fn Session.rewind(mut sess: Session, keep_pos: u64, seed: u64) {
     sess.pos = clamped
     sess.prompt_tokens = clamped
     sess.generated_tokens = 0
+    sess.lm_head_rows_computed = 0
+    sess.lm_head_rows_skipped = 0
+    sess.last_allowed_tokens = sess.config.n_vocab
     sess.pending_token = .None
+    sess.hidden_ready = false
 }
 
 /// Replaces sampling parameters without reallocating buffers.
@@ -166,12 +183,18 @@ pub fn Session.prefill_tokens(
     if sess.pos + n > sess.config.max_seq_len {
         fail .ContextFull { max_seq_len: sess.config.max_seq_len }
     }
+    let has_grammar = sess.grammar is .Some(_)
+    let final_mode = if has_grammar { ForwardMode.Hidden } else { ForwardMode.Decode }
     if n == 1 {
         let tok = tokens[0]
-        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, tok, sess.pos, .Decode)?
+        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, tok, sess.pos, final_mode)?
         sess.sampler.record_token(tok)
         sess.pos += 1
         sess.prompt_tokens += 1
+        sess.hidden_ready = has_grammar
+        if !has_grammar {
+            sess.lm_head_rows_computed += sess.config.n_vocab
+        }
         return 1
     }
 
@@ -185,7 +208,7 @@ pub fn Session.prefill_tokens(
         while idx < n {
             let step = std.num.min(PREFILL_BATCH_CAP, n - idx)
             let is_last = idx + step == n
-            let mode = if is_last { ForwardMode.Decode } else { ForwardMode.Prefill }
+            let mode = if is_last { final_mode } else { ForwardMode.Prefill }
             forward_batch(
                 sess.config,
                 sess.weights,
@@ -208,6 +231,10 @@ pub fn Session.prefill_tokens(
     match batch_res {
         .Ok(_) => ()
         .Err(e) => fail e
+    }
+    sess.hidden_ready = has_grammar
+    if !has_grammar {
+        sess.lm_head_rows_computed += sess.config.n_vocab
     }
     sess.prompt_tokens += n
     n
@@ -252,39 +279,140 @@ pub enum DecodeIdOutcome {
     Stop { reason: StopReason },
 }
 
-/// Executes one allocation-free token step (forward + grammar mask + sample + accept).
+/// Masks `logits` in place from a strictly ascending `allowed_ids` slice (`O(n_vocab)`).
+priv fn mask_logits_from_sorted(mut logits: [f32], allowed_ids: [u32]) {
+    let p: u64 = 0
+    let n_allowed = allowed_ids.len()
+    for tid in 0..logits.len() {
+        if p < n_allowed && allowed_ids[p].to_u64() == tid {
+            p += 1
+        } else {
+            logits[tid] = std.f32.NEG_INFINITY
+        }
+    }
+}
+
+/// Executes one allocation-free token step (forward + grammar-guided sparse `lm_head` + sample).
+///
+/// When a JSON Schema or Regex constraint is active:
+/// - `n_allowed == 1`: skips 100% of `lm_head` (KV-only `.Prefill` fast-forward).
+/// - `1 < n_allowed < n_vocab / 4`: runs `.Hidden` + `Compute.matvec_sparse` over ONLY allowed rows.
+/// - Otherwise: runs dense `.Decode` + sorted bitmask, preserving 100% bit-for-bit parity.
 pub fn Session.step_id(
     mut sess: Session,
     data: [u8],
 ) -> DecodeIdOutcome needs { Compute } fails { Error } {
-    if sess.pending_token is .Some(prev) {
-        if sess.pos >= sess.config.max_seq_len {
+    let has_grammar = sess.grammar is .Some(_)
+    let id: u32 = 0
+
+    if !has_grammar {
+        if sess.pending_token is .Some(prev) {
+            if sess.pos >= sess.config.max_seq_len {
+                return .Stop { reason: .ContextFull }
+            }
+            forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, prev, sess.pos, .Decode)?
+            sess.pos += 1
+            sess.pending_token = .None
+            sess.hidden_ready = false
+            sess.lm_head_rows_computed += sess.config.n_vocab
+        } else if sess.hidden_ready {
+            quantize_for_weight(sess.state.xb, sess.weights.output.quant, mut sess.state.q8_act)
+            Compute.matvec(mut sess.state.logits, sess.weights.output, data, sess.state.xb, sess.state.q8_act)
+            sess.hidden_ready = false
+            sess.lm_head_rows_computed += sess.config.n_vocab
+        }
+        sess.last_allowed_tokens = sess.config.n_vocab
+        id = sess.sampler.sample(mut sess.state.logits)
+    } else {
+        if sess.pending_token is .Some(_) && sess.pos >= sess.config.max_seq_len {
             return .Stop { reason: .ContextFull }
         }
-        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, prev, sess.pos, .Decode)?
-        sess.pos += 1
-        sess.pending_token = .None
-    }
-
-    // Apply active grammar bitmask before sampling (zero allocs).
-    let has_grammar = sess.grammar is .Some(_)
-    if has_grammar {
+        let n_allowed: u64 = 0
         let g_opt = std.mem.replace(mut sess.grammar, .None)
         if g_opt is .Some(g) {
-            let mask_res = try g.mask_logits(mut sess.state.logits)
+            let allow_res = try g.compute_allowed_ids(mut sess.state.allowed_ids)
             sess.grammar = .Some(move g)
-            match mask_res {
-                .Ok(_) => ()
-                .Err(e) => fail e
+            match allow_res {
+                .Ok(cnt) => n_allowed = cnt,
+                .Err(e) => fail e,
             }
         }
-    }
+        sess.last_allowed_tokens = n_allowed
 
-    let id = sess.sampler.sample(mut sess.state.logits)
+        if n_allowed == 1 {
+            // Forced single-token fast-forward: skip 100% of `lm_head`!
+            if sess.pending_token is .Some(prev) {
+                forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, prev, sess.pos, .Prefill)?
+                sess.pos += 1
+                sess.pending_token = .None
+            }
+            sess.hidden_ready = false
+            sess.lm_head_rows_skipped += sess.config.n_vocab
+            sess.sampler.advance_forced()
+            id = sess.state.allowed_ids[0]
+        } else if n_allowed > 1 && n_allowed * 4 < sess.config.n_vocab {
+            // Grammar-guided sparse `lm_head`: project ONLY the `n_allowed` valid vocabulary rows!
+            if sess.pending_token is .Some(prev) {
+                forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, prev, sess.pos, .Hidden)?
+                sess.pos += 1
+                sess.pending_token = .None
+                sess.hidden_ready = true
+            }
+            if sess.hidden_ready {
+                quantize_for_weight(sess.state.xb, sess.weights.output.quant, mut sess.state.q8_act)
+                Compute.matvec_sparse(
+                    mut sess.state.logits[0..n_allowed],
+                    sess.weights.output,
+                    data,
+                    sess.state.xb,
+                    sess.state.q8_act,
+                    sess.state.allowed_ids[0..n_allowed],
+                )
+                sess.hidden_ready = false
+                sess.lm_head_rows_computed += n_allowed
+                sess.lm_head_rows_skipped += sess.config.n_vocab - n_allowed
+            } else {
+                // Dense logits were already computed prior to attaching the constraint; compact in place.
+                for i in 0..n_allowed {
+                    sess.state.logits[i] = sess.state.logits[sess.state.allowed_ids[i].to_u64()]
+                }
+            }
+            id = sess.sampler.sample_sparse(
+                sess.state.allowed_ids[0..n_allowed],
+                mut sess.state.logits[0..n_allowed],
+            )
+        } else {
+            // Dense fallback (`n_allowed >= n_vocab / 4` or `n_allowed == 0`).
+            if sess.pending_token is .Some(prev) {
+                forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, prev, sess.pos, .Decode)?
+                sess.pos += 1
+                sess.pending_token = .None
+                sess.hidden_ready = false
+                sess.lm_head_rows_computed += sess.config.n_vocab
+            } else if sess.hidden_ready {
+                quantize_for_weight(sess.state.xb, sess.weights.output.quant, mut sess.state.q8_act)
+                Compute.matvec(mut sess.state.logits, sess.weights.output, data, sess.state.xb, sess.state.q8_act)
+                sess.hidden_ready = false
+                sess.lm_head_rows_computed += sess.config.n_vocab
+            }
+            if n_allowed == 0 {
+                let g_mask = std.mem.replace(mut sess.grammar, .None)
+                if g_mask is .Some(g) {
+                    let mask_res = try g.mask_logits(mut sess.state.logits)
+                    sess.grammar = .Some(move g)
+                    match mask_res {
+                        .Ok(_) => ()
+                        .Err(e) => fail e
+                    }
+                }
+            } else {
+                mask_logits_from_sorted(mut sess.state.logits, sess.state.allowed_ids[0..n_allowed])
+            }
+            id = sess.sampler.sample(mut sess.state.logits)
+        }
 
-    if has_grammar {
-        let g_opt = std.mem.replace(mut sess.grammar, .None)
-        if g_opt is .Some(g) {
+        let g_acc = std.mem.replace(mut sess.grammar, .None)
+        if g_acc is .Some(g) {
             let acc_res = try g.accept_token(id)
             sess.grammar = .Some(move g)
             match acc_res {

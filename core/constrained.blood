@@ -13,6 +13,9 @@ priv const GRAMMAR_ERR_INVALID: i32 = -4  // Invalid JSON Schema or regex syntax
 priv const GRAMMAR_ERR_LIMIT: i32 = -5    // Exceeded fixed compile/runtime safety limit.
 priv const GRAMMAR_ERR_REJECTED: i32 = -7 // Token rejected by the active grammar constraint.
 
+/// Token flag: valid non-terminating byte sequence inside a JSON string body (`PH_STR`/`STR_BODY`).
+priv const TOK_FLAG_PLAIN_STR: u8 = 1
+
 /// Supported grammar specification formats for constrained decoding.
 @derive(Copy, Eq, Show)
 pub enum ConstraintKind {
@@ -22,9 +25,9 @@ pub enum ConstraintKind {
     Regex,
 }
 
-/// Pure-Blood constrained decoding engine holding vocabulary CSR bytes, compiled JSON Schema or
-/// Regex automaton, current parser state, and pre-allocated scratch state for zero-allocation
-/// logit masking during token generation.
+/// Pure-Blood constrained decoding engine holding vocabulary CSR bytes, first-byte inverted
+/// bucket index, precomputed token flags, compiled JSON Schema or Regex automaton, current
+/// parser state, and pre-allocated scratch state for zero-allocation sparse `lm_head` masking.
 pub struct GrammarEngine {
     pub vocab_size: u64,
     priv n_tokens: u64,
@@ -32,6 +35,10 @@ pub struct GrammarEngine {
     priv data: Vec<u8>,
     priv is_stop: Vec<u8>,
     priv is_special: Vec<u8>,
+    priv tok_flags: Vec<u8>,
+    priv stop_tids: Vec<u32>,
+    priv bucket_off: Vec<u32>,
+    priv bucket_tids: Vec<u32>,
     priv kind: ConstraintKind,
     priv schema: SchemaGrammar,
     priv regex: RegexNfa,
@@ -81,6 +88,53 @@ pub fn GrammarEngine.compile(
         if idx < n_tokens { is_special[idx] = 1 }
     }
 
+    // Precompute stop token list, plain-string O(1) flags, and first-byte bucket index.
+    let stop_tids: Vec<u32> = []
+    let tok_flags: Vec<u8> = Vec.filled<u8>(n_tokens, 0)
+    let counts: [u32; 256] = [0u32; 256]
+    let total_indexed: u64 = 0
+    let limit_idx = std.num.min(n_tokens, vocab_size.to_u64())
+    for tid in 0..limit_idx {
+        if is_stop[tid] != 0 {
+            stop_tids.push(tid.to_u32())
+            continue
+        }
+        if is_special[tid] != 0 {
+            continue
+        }
+        let s_off = own_offsets[tid].to_u64()
+        let e_off = own_offsets[tid + 1].to_u64()
+        if e_off <= s_off {
+            continue
+        }
+        let b0 = own_data[s_off].to_u64()
+        counts[b0] += 1
+        total_indexed += 1
+        if kind == .JsonSchema && is_plain_json_str_token(own_data.view_of()[s_off..e_off]) {
+            tok_flags[tid] = TOK_FLAG_PLAIN_STR
+        }
+    }
+    let bucket_off: Vec<u32> = Vec.filled<u32>(257, 0)
+    let acc_off: u32 = 0
+    for b in 0..256u64 {
+        bucket_off[b] = acc_off
+        acc_off += counts[b]
+    }
+    bucket_off[256] = acc_off
+    let write_cur: [u32; 256] = [0u32; 256]
+    for b in 0..256u64 { write_cur[b] = bucket_off[b] }
+    let bucket_tids: Vec<u32> = Vec.filled<u32>(total_indexed, 0)
+    for tid in 0..limit_idx {
+        if is_stop[tid] != 0 || is_special[tid] != 0 { continue }
+        let s_off = own_offsets[tid].to_u64()
+        let e_off = own_offsets[tid + 1].to_u64()
+        if e_off <= s_off { continue }
+        let b0 = own_data[s_off].to_u64()
+        let pos = write_cur[b0].to_u64()
+        bucket_tids[pos] = tid.to_u32()
+        write_cur[b0] += 1
+    }
+
     let schema: SchemaGrammar = empty_schema_grammar()
     let regex: RegexNfa = empty_regex_nfa()
     let schema_cur: SchemaState = empty_schema_state()
@@ -104,6 +158,10 @@ pub fn GrammarEngine.compile(
         data: move own_data,
         is_stop: move is_stop,
         is_special: move is_special,
+        tok_flags: move tok_flags,
+        stop_tids: move stop_tids,
+        bucket_off: move bucket_off,
+        bucket_tids: move bucket_tids,
         kind,
         schema: move schema,
         regex: move regex,
@@ -113,6 +171,178 @@ pub fn GrammarEngine.compile(
         terminated: false,
         active: true,
     }
+}
+
+/// Zero-allocation in-place ascending heapsort over `xs[0..n]`.
+priv fn sort_u32_asc(mut xs: [u32], n: u64) {
+    if n <= 1 { return }
+    let start: u64 = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let largest = root
+            if xs[child] > xs[largest] { largest = child }
+            let right = child + 1
+            if right < n && xs[right] > xs[largest] { largest = right }
+            if largest == root { break }
+            let tmp = xs[root]
+            xs[root] = xs[largest]
+            xs[largest] = tmp
+            root = largest
+        }
+    }
+    let end: u64 = n
+    while end > 1 {
+        end -= 1
+        let tmp = xs[0]
+        xs[0] = xs[end]
+        xs[end] = tmp
+        let root: u64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let largest = root
+            if xs[child] > xs[largest] { largest = child }
+            let right = child + 1
+            if right < end && xs[right] > xs[largest] { largest = right }
+            if largest == root { break }
+            let t2 = xs[root]
+            xs[root] = xs[largest]
+            xs[largest] = t2
+            root = largest
+        }
+    }
+}
+
+/// Writes all grammar-allowed token IDs (strictly ascending) into `out_ids` with zero heap
+/// allocations and returns the number of allowed tokens written.
+///
+/// Uses a precomputed first-byte inverted index for sparse grammar states (visiting only the
+/// active byte buckets instead of the entire 150k vocabulary) and an O(1) plain-string token
+/// flag inside JSON string bodies.
+pub fn GrammarEngine.compute_allowed_ids(
+    mut g: GrammarEngine,
+    mut out_ids: [u32],
+) -> u64 fails { Error } {
+    if !g.active { fail .GrammarError { code: GRAMMAR_ERR_HANDLE } }
+    if g.terminated { return 0 }
+
+    let limit: u64 = std.num.min(std.num.min(g.n_tokens, g.vocab_size), out_ids.len())
+    let can_stop: bool = match g.kind {
+        .JsonSchema => schema_can_finish(g.schema, g.schema_cur),
+        .Regex => regex_can_finish(g.regex, g.regex_cur),
+    }
+    let first_ok: [u64; 4] = match g.kind {
+        .JsonSchema => schema_allowed_first_bytes(g.schema, g.schema_cur, mut g.schema_tmp),
+        .Regex => regex_allowed_first_bytes(g.regex, g.regex_cur),
+    }
+    let in_plain_str: bool = g.kind == .JsonSchema && schema_in_plain_str_body(g.schema_cur)
+
+    // Count candidate tokens across allowed first-byte buckets.
+    let cand_total: u64 = 0
+    for w in 0..4u64 {
+        let bits = first_ok[w]
+        while bits != 0 {
+            let bit = bits.trailing_zeros()
+            bits &= bits - 1
+            let b = w * 64 + bit
+            cand_total += (g.bucket_off[b + 1] - g.bucket_off[b]).to_u64()
+        }
+    }
+
+    let count: u64 = 0
+    // Fast Path A: inverted first-byte bucket scan when allowed first bytes cover < 25% of vocab.
+    if cand_total * 4 < limit {
+        if can_stop {
+            for sid in g.stop_tids {
+                if sid.to_u64() < limit && count < out_ids.len() {
+                    out_ids[count] = sid
+                    count += 1
+                }
+            }
+        }
+        let n_buckets: u64 = if can_stop && !g.stop_tids.is_empty() { 1 } else { 0 }
+        for w in 0..4u64 {
+            let bits = first_ok[w]
+            while bits != 0 {
+                let bit = bits.trailing_zeros()
+                bits &= bits - 1
+                let b = w * 64 + bit
+                let lo = g.bucket_off[b].to_u64()
+                let hi = g.bucket_off[b + 1].to_u64()
+                if lo >= hi { continue }
+                n_buckets += 1
+                for k in lo..hi {
+                    let tid_u32 = g.bucket_tids[k]
+                    let tid = tid_u32.to_u64()
+                    if tid >= limit { continue }
+                    let start: u64 = g.offsets[tid].to_u64()
+                    let end: u64 = g.offsets[tid + 1].to_u64()
+                    if end - start == 1 || (in_plain_str && (g.tok_flags[tid] & TOK_FLAG_PLAIN_STR) != 0) {
+                        out_ids[count] = tid_u32
+                        count += 1
+                        continue
+                    }
+                    let tok_bytes: [u8] = g.data[start..end]
+                    let allowed: bool = match g.kind {
+                        .JsonSchema => schema_step_bytes(g.schema, g.schema_cur, mut g.schema_tmp, tok_bytes),
+                        .Regex => regex_step_bytes(g.regex, g.regex_cur, tok_bytes) is .Some(_),
+                    }
+                    if allowed {
+                        out_ids[count] = tid_u32
+                        count += 1
+                    }
+                }
+            }
+        }
+        // Single bucket without stops is already strictly ascending; sort only when merging > 1 bucket.
+        if n_buckets > 1 && count > 1 {
+            sort_u32_asc(mut out_ids, count)
+        }
+        return count
+    }
+
+    // Fast Path B: broad vocabulary scan with O(1) plain-string bypass (output already sorted).
+    for tid in 0..limit {
+        if g.is_stop[tid] != 0 {
+            if can_stop {
+                out_ids[count] = tid.to_u32()
+                count += 1
+            }
+            continue
+        }
+        if g.is_special[tid] != 0 {
+            continue
+        }
+        if in_plain_str && (g.tok_flags[tid] & TOK_FLAG_PLAIN_STR) != 0 {
+            out_ids[count] = tid.to_u32()
+            count += 1
+            continue
+        }
+        let start: u64 = g.offsets[tid].to_u64()
+        let end: u64 = g.offsets[tid + 1].to_u64()
+        if end <= start || !bm_has(first_ok, g.data[start]) {
+            continue
+        }
+        if end - start == 1 {
+            out_ids[count] = tid.to_u32()
+            count += 1
+            continue
+        }
+        let tok_bytes: [u8] = g.data[start..end]
+        let allowed: bool = match g.kind {
+            .JsonSchema => schema_step_bytes(g.schema, g.schema_cur, mut g.schema_tmp, tok_bytes),
+            .Regex => regex_step_bytes(g.regex, g.regex_cur, tok_bytes) is .Some(_),
+        }
+        if allowed {
+            out_ids[count] = tid.to_u32()
+            count += 1
+        }
+    }
+    count
 }
 
 /// Masks every disallowed token in `logits` to `-infinity` with zero heap allocations.
@@ -222,4 +452,8 @@ pub fn GrammarEngine.close(mut g: GrammarEngine) {
     g.data.clear()
     g.is_stop.clear()
     g.is_special.clear()
+    g.tok_flags.clear()
+    g.stop_tids.clear()
+    g.bucket_off.clear()
+    g.bucket_tids.clear()
 }

@@ -291,3 +291,171 @@ pub fn Sampler.sample(mut s: Sampler, mut logits: [f32]) -> u32 {
     }
     s.cand_ids[kept - 1]
 }
+
+/// Advances the PRNG identically to a single-candidate [[Sampler.sample]] call so forced
+/// single-token grammar steps preserve exact bit-for-bit parity with dense decoding.
+pub fn Sampler.advance_forced(mut s: Sampler) {
+    if s.config.temperature > 0.0 && s.config.top_k != 1 {
+        let _ = s.rng.next_f32()
+    }
+}
+
+/// Binary searches strictly ascending `ids` for `target`, returning its index or `ids.len()`.
+@inline
+priv fn find_sorted_id(ids: [u32], target: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = ids[mid]
+        if v == target {
+            return mid
+        } else if v < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    ids.len()
+}
+
+/// Applies repetition penalty and samples directly from sparse `(ids, vals)` pairs (where `ids`
+/// is strictly ascending) with zero heap allocations — bit-for-bit identical to [[Sampler.sample]]
+/// over a full vocabulary vector with all other logits set to `-infinity`.
+pub fn Sampler.sample_sparse(mut s: Sampler, ids: [u32], mut vals: [f32]) -> u32 {
+    let n: u64 = std.num.min(ids.len(), vals.len())
+    if n == 0 { return 0 }
+
+    // Step 1: Repetition penalty over unique recent token IDs present in `ids`.
+    let pen: f32 = s.config.repeat_penalty
+    if pen > 0.0 && pen != 1.0 && pen.is_finite() && s.recent_len > 0 {
+        for i in 0..s.recent_len {
+            let tok: u32 = s.recent[i]
+            let dup: bool = for j in 0..i {
+                if s.recent[j] == tok { break true }
+            } else { false }
+            if !dup {
+                let pos = find_sorted_id(ids[0..n], tok)
+                if pos < n {
+                    let v: f32 = vals[pos]
+                    if v.is_finite() {
+                        vals[pos] = if v > 0.0 { v / pen } else { v * pen }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 2: Greedy argmax fast path.
+    if s.config.temperature <= 0.0 || s.config.top_k == 1 {
+        let best_id: u32 = 0
+        let best_val: f32 = std.f32.NEG_INFINITY
+        let found: bool = false
+        for i in 0..n {
+            let v: f32 = vals[i]
+            if v.is_finite() && (!found || v > best_val) {
+                best_val = v
+                best_id = ids[i]
+                found = true
+            }
+        }
+        return best_id
+    }
+
+    // Step 3: Max finite logit.
+    let max_logit: f32 = std.f32.NEG_INFINITY
+    let has_finite: bool = false
+    for i in 0..n {
+        let v: f32 = vals[i]
+        if v.is_finite() && (!has_finite || v > max_logit) {
+            max_logit = v
+            has_finite = true
+        }
+    }
+    if !has_finite || !max_logit.is_finite() {
+        return 0
+    }
+
+    // Step 4: Temperature scaling, exp, and min_p filter.
+    let inv_t: f32 = 1.0 / s.config.temperature
+    let min_p: f32 = if s.config.min_p > 1.0 {
+        1.0
+    } else if s.config.min_p < 0.0 {
+        0.0
+    } else {
+        s.config.min_p
+    }
+    let cand_cap: u64 = std.num.min(s.cand_ids.len(), s.cand_vals.len())
+    let n_cand: u64 = 0
+    for i in 0..n {
+        let v: f32 = vals[i]
+        if v.is_finite() {
+            let prob: f32 = std.f32.exp((v - max_logit) * inv_t)
+            if prob > 0.0 && prob >= min_p && n_cand < cand_cap {
+                s.cand_ids[n_cand] = ids[i]
+                s.cand_vals[n_cand] = prob
+                n_cand += 1
+            }
+        }
+    }
+    if n_cand == 0 {
+        let best_id: u32 = 0
+        let best_val: f32 = std.f32.NEG_INFINITY
+        let found: bool = false
+        for i in 0..n {
+            let v: f32 = vals[i]
+            if v.is_finite() && (!found || v > best_val) {
+                best_val = v
+                best_id = ids[i]
+                found = true
+            }
+        }
+        return best_id
+    }
+
+    // Step 5-7: Sort, top-k, top-p, RNG draw (identical to dense Sampler.sample).
+    sort_candidates_desc(
+        mut s.cand_ids.items.slice_mut(0, n_cand),
+        mut s.cand_vals.items.slice_mut(0, n_cand),
+        n_cand,
+    )
+    if s.config.top_k > 0 && n_cand > s.config.top_k {
+        n_cand = s.config.top_k
+    }
+    let sum: f32 = 0.0
+    for i in 0..n_cand { sum += s.cand_vals[i] }
+    if !(sum > 0.0) || !sum.is_finite() {
+        return s.cand_ids[0]
+    }
+    let inv_sum: f32 = 1.0 / sum
+    for i in 0..n_cand { s.cand_vals[i] *= inv_sum }
+
+    let kept: u64 = n_cand
+    if s.config.top_p <= 0.0 {
+        kept = 1
+    } else if s.config.top_p < 1.0 {
+        let cum: f32 = 0.0
+        kept = 0
+        for i in 0..n_cand {
+            cum += s.cand_vals[i]
+            kept += 1
+            if cum >= s.config.top_p { break }
+        }
+        if kept == 0 { kept = 1 }
+    }
+
+    let kept_sum: f32 = 0.0
+    for i in 0..kept { kept_sum += s.cand_vals[i] }
+    let inv_kept: f32 = 1.0 / kept_sum
+    let u: f32 = s.rng.next_f32()
+    let acc: f32 = 0.0
+    for i in 0..kept {
+        let p: f32 = s.cand_vals[i] * inv_kept
+        s.cand_vals[i] = p
+        acc += p
+        if u < acc {
+            return s.cand_ids[i]
+        }
+    }
+    s.cand_ids[kept - 1]
+}

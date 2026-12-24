@@ -241,3 +241,114 @@ test "format_chat produces exact ChatML and Llama3 templates" {
     let llama3 = format_chat(.Llama3, msgs)
     assert llama3 == "<|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHi<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
 }
+
+/// Runs reference dense `.Decode` + `GrammarEngine.mask_logits` + `Sampler.sample` to verify
+/// bit-for-bit equivalence against `Session.step_id`'s sparse `lm_head` + forced fast-forward.
+priv fn run_dense_grammar_oracle(
+    buf: [u8],
+    prompt: [u32],
+    schema: str,
+    scfg: SamplerConfig,
+    max_steps: u64,
+) -> Vec<u32> fails { Error } {
+    let config = ModelConfig.from_gguf(buf, 64)?
+    let weights = ModelWeights.from_gguf(buf, mut config)?
+    let tok = Tokenizer.from_gguf(buf)?
+    let kv = KvCache.new(config)
+    let st = ScratchState.new(config, buf, weights.rope_freqs)
+    let sampler = Sampler.new(config.n_vocab, scfg)
+    let gvocab = tok.build_grammar_vocab()
+    let g = GrammarEngine.compile(
+        gvocab.offsets,
+        gvocab.data,
+        gvocab.stop_ids,
+        gvocab.special_ids,
+        config.n_vocab.to_u32(),
+        .JsonSchema,
+        schema,
+    )?
+
+    let out: Vec<u32> = []
+    let pos: u64 = 0
+    provide { Compute.Serial } {
+        for i in 0..prompt.len() {
+            let mode = if i + 1 == prompt.len() { ForwardMode.Decode } else { ForwardMode.Prefill }
+            forward_token(config, weights, buf, mut kv, mut st, prompt[i], pos, mode)?
+            sampler.record_token(prompt[i])
+            pos += 1
+        }
+        let pending: Option<u32> = .None
+        for _ in 0..max_steps {
+            if pending is .Some(prev) {
+                if pos >= config.max_seq_len { break }
+                forward_token(config, weights, buf, mut kv, mut st, prev, pos, .Decode)?
+                pos += 1
+                pending = .None
+            }
+            g.mask_logits(mut st.logits)?
+            let id = sampler.sample(mut st.logits)
+            let done = g.accept_token(id)?
+            if done || tok.is_stop_token(id) { break }
+            sampler.record_token(id)
+            out.push(id)
+            pending = .Some(id)
+        }
+    }
+    out
+}
+
+test "grammar-guided sparse lm_head matches dense mask_logits bit-for-bit" {
+    let buf = build_json_vocab_gguf(32, 1, 64)
+    let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"},"age":{"type":"integer"}},"required":["ok","age"],"additionalProperties":false}"#
+    let prompt: [u32; 2] = [12, 13]
+
+    // 1. Greedy parity
+    let greedy = SamplerConfig.greedy()
+    let ref_greedy = run_dense_grammar_oracle(buf, prompt, schema, greedy, 32)?
+    let sess_g = Session.from_gguf(buf, 64, greedy)?
+    sess_g.set_constraint(.JsonSchema, schema)?
+    let sparse_greedy: Vec<u32> = []
+    provide { Compute.Serial } {
+        let _ = sess_g.prefill_tokens(buf, prompt)?
+        for _ in 0..32u64 {
+            match sess_g.step_id(buf)? {
+                .Emit { id } => sparse_greedy.push(id),
+                .Stop { .. } => break,
+            }
+        }
+    }
+    assert sparse_greedy.len() == ref_greedy.len() && sparse_greedy.len() > 0
+    for i in 0..sparse_greedy.len() {
+        assert sparse_greedy[i] == ref_greedy[i]
+    }
+    assert sess_g.lm_head_rows_skipped > 0
+
+    // 2. Stochastic parity (temperature + top-k + top-p + repeat-penalty + RNG sync on forced tokens)
+    let stoch = SamplerConfig {
+        temperature: 0.8,
+        top_k: 8,
+        top_p: 0.95,
+        min_p: 0.0,
+        repeat_penalty: 1.5,
+        repeat_window: 32,
+        seed: 77,
+    }
+    let ref_stoch = run_dense_grammar_oracle(buf, prompt, schema, stoch, 32)?
+    let sess_s = Session.from_gguf(buf, 64, stoch)?
+    sess_s.set_constraint(.JsonSchema, schema)?
+    let sparse_stoch: Vec<u32> = []
+    provide { Compute.Serial } {
+        let _ = sess_s.prefill_tokens(buf, prompt)?
+        for _ in 0..32u64 {
+            match sess_s.step_id(buf)? {
+                .Emit { id } => sparse_stoch.push(id),
+                .Stop { .. } => break,
+            }
+        }
+    }
+    assert sparse_stoch.len() == ref_stoch.len() && sparse_stoch.len() > 0
+    for i in 0..sparse_stoch.len() {
+        assert sparse_stoch[i] == ref_stoch[i]
+    }
+    assert sess_s.lm_head_rows_skipped > 0
+}

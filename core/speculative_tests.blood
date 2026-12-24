@@ -1,0 +1,184 @@
+/// Differential parity and `@budget(max_heap_allocs: 0)` proofs for `core/speculative.blood`.
+namespace llama.core
+
+/// Builds a synthetic GGUF with a configurable RNG seed so target and draft can have identical
+/// or deliberately mismatched weights while sharing the same vocabulary.
+priv fn build_spec_gguf(n_embd: u64, n_layers: u64, max_seq: u64, weight_seed: u64) -> Vec<u8> {
+    let n_vocab: u64 = 16
+    let n_heads: u64 = 4
+    let n_kv_heads: u64 = 2
+    let head_dim = n_embd / n_heads
+    let kv_dim = n_kv_heads * head_dim
+    let n_ff = n_embd * 2
+
+    let w = std.bytes.Writer.new()
+    w.push_u32_le(gguf.MAGIC_LE)
+    w.push_u32_le(3u32)
+    let tensor_count: u64 = 2 + n_layers * 9
+    let kv_count: u64 = 15
+    w.push_u64_le(tensor_count)
+    w.push_u64_le(kv_count)
+
+    push_kv_str(mut w, "general.architecture", "llama")
+    push_kv_str(mut w, "general.name", "synthetic-spec-test")
+    push_kv_u32(mut w, "llama.block_count", n_layers.to_u32())
+    push_kv_u32(mut w, "llama.embedding_length", n_embd.to_u32())
+    push_kv_u32(mut w, "llama.attention.head_count", n_heads.to_u32())
+    push_kv_u32(mut w, "llama.attention.head_count_kv", n_kv_heads.to_u32())
+    push_kv_u32(mut w, "llama.feed_forward_length", n_ff.to_u32())
+    push_kv_u32(mut w, "llama.context_length", max_seq.to_u32())
+    push_kv_f32(mut w, "llama.rope.freq_base", 10000.0)
+    push_kv_f32(mut w, "llama.attention.layer_norm_rms_epsilon", 1.0e-5)
+    push_kv_str(mut w, "tokenizer.ggml.model", "gpt2")
+    push_kv_u32(mut w, "tokenizer.ggml.bos_token_id", 0u32)
+    push_kv_u32(mut w, "tokenizer.ggml.eos_token_id", 0u32)
+    push_kv_bool(mut w, "tokenizer.ggml.add_bos_token", false)
+
+    push_str_len(mut w, "tokenizer.ggml.tokens")
+    w.push_u32_le(9u32)
+    w.push_u32_le(8u32)
+    w.push_u64_le(n_vocab)
+    for i in 0..n_vocab {
+        if i == 0 {
+            push_str_len(mut w, "<|endoftext|>")
+        } else {
+            push_str_len(mut w, "t$i")
+        }
+    }
+
+    let names: Vec<str> = []
+    let d0s: Vec<u64> = []
+    let d1s: Vec<u64> = []
+    let ndims: Vec<u32> = []
+    names.push("token_embd.weight"); d0s.push(n_embd); d1s.push(n_vocab); ndims.push(2)
+    names.push("output_norm.weight"); d0s.push(n_embd); d1s.push(1); ndims.push(1)
+    for l in 0..n_layers {
+        names.push("blk.${l}.attn_norm.weight"); d0s.push(n_embd); d1s.push(1); ndims.push(1)
+        names.push("blk.${l}.attn_q.weight"); d0s.push(n_embd); d1s.push(n_embd); ndims.push(2)
+        names.push("blk.${l}.attn_k.weight"); d0s.push(n_embd); d1s.push(kv_dim); ndims.push(2)
+        names.push("blk.${l}.attn_v.weight"); d0s.push(n_embd); d1s.push(kv_dim); ndims.push(2)
+        names.push("blk.${l}.attn_output.weight"); d0s.push(n_embd); d1s.push(n_embd); ndims.push(2)
+        names.push("blk.${l}.ffn_norm.weight"); d0s.push(n_embd); d1s.push(1); ndims.push(1)
+        names.push("blk.${l}.ffn_gate.weight"); d0s.push(n_embd); d1s.push(n_ff); ndims.push(2)
+        names.push("blk.${l}.ffn_up.weight"); d0s.push(n_embd); d1s.push(n_ff); ndims.push(2)
+        names.push("blk.${l}.ffn_down.weight"); d0s.push(n_ff); d1s.push(n_embd); ndims.push(2)
+    }
+
+    let rel_off: u64 = 0
+    let offs: Vec<u64> = []
+    for i in 0..names.len() {
+        offs.push(rel_off)
+        push_str_len(mut w, names[i])
+        w.push_u32_le(ndims[i])
+        w.push_u64_le(d0s[i])
+        if ndims[i] == 2 { w.push_u64_le(d1s[i]) }
+        w.push_u32_le(0u32)
+        w.push_u64_le(rel_off)
+        let bytes = d0s[i] * d1s[i] * 4
+        rel_off = ((rel_off + bytes + 31) / 32) * 32
+    }
+    while w.view_of().len() % 32 != 0 { w.push_u8(0u8) }
+    let data_start = w.view_of().len()
+
+    let rng = Rng.new(weight_seed)
+    for i in 0..names.len() {
+        while w.view_of().len() - data_start < offs[i] { w.push_u8(0u8) }
+        let elems = d0s[i] * d1s[i]
+        let is_norm = ndims[i] == 1
+        for _ in 0..elems {
+            let val: f32 = if is_norm { 1.0 } else { (rng.next_f32() - 0.5) * 0.25 }
+            w.push_u32_le(val.to_bits())
+        }
+    }
+    w.into_vec()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_spec_round(
+    mut spec: SpeculativeSession,
+    target_data: [u8],
+    draft_data: [u8],
+    max_emit: u64,
+    mut out_ids: [u32],
+) -> SpecRoundOutcome fails { Error } {
+    provide { Compute.Serial } {
+        spec.step_round(target_data, draft_data, max_emit, mut out_ids)?
+    }
+}
+
+test "speculative decoding matches target-only greedy bit-for-bit (matching and mismatched drafts)" {
+    let target_buf = build_spec_gguf(32, 2, 64, 101)
+    let bad_draft_buf = build_spec_gguf(32, 1, 64, 999)
+    let prompt: [u32; 3] = [2, 5, 9]
+    let scfg = SamplerConfig { repeat_penalty: 1.15, repeat_window: 32, ..SamplerConfig.greedy() }
+
+    // 1. Reference target-only greedy tokens.
+    let ref_sess = Session.from_gguf(target_buf, 64, scfg)?
+    let ref_ids: Vec<u32> = []
+    provide { Compute.Serial } {
+        let _ = ref_sess.prefill_tokens(target_buf, prompt)?
+        for _ in 0..16u64 {
+            match ref_sess.step_id(target_buf)? {
+                .Emit { id } => ref_ids.push(id),
+                .Stop { .. } => break,
+            }
+        }
+    }
+    assert ref_ids.len() == 16
+
+    // 2. Self-draft (100% acceptance): must match bit-for-bit in ~4 target passes!
+    let t1 = Session.from_gguf(target_buf, 64, scfg)?
+    let d1 = Session.from_gguf(target_buf, 64, scfg)?
+    let spec1 = SpeculativeSession.new(move t1, move d1, 4)?
+    let got1: Vec<u32> = []
+    let out_buf: [u32; 8] = [0u32; 8]
+    provide { Compute.Serial } {
+        let _ = spec1.prefill_tokens(target_buf, target_buf, prompt)?
+        while got1.len() < 16 {
+            let res = spec1.step_round(target_buf, target_buf, 16 - got1.len(), mut out_buf)?
+            for i in 0..res.emitted { got1.push(out_buf[i]) }
+            if res.stop is .Some(_) { break }
+        }
+    }
+    assert got1.len() == ref_ids.len()
+    for i in 0..ref_ids.len() { assert got1[i] == ref_ids[i] }
+    assert spec1.accepted_tokens == spec1.proposed_tokens
+    assert spec1.target_passes <= 5
+
+    // 3. Deliberately mismatched draft (heavy rollbacks): STILL 100% bit-for-bit identical!
+    let t2 = Session.from_gguf(target_buf, 64, scfg)?
+    let d2 = Session.from_gguf(bad_draft_buf, 64, scfg)?
+    let spec2 = SpeculativeSession.new(move t2, move d2, 4)?
+    let got2: Vec<u32> = []
+    provide { Compute.Serial } {
+        let _ = spec2.prefill_tokens(target_buf, bad_draft_buf, prompt)?
+        while got2.len() < 16 {
+            let res = spec2.step_round(target_buf, bad_draft_buf, 16 - got2.len(), mut out_buf)?
+            for i in 0..res.emitted { got2.push(out_buf[i]) }
+            if res.stop is .Some(_) { break }
+        }
+    }
+    assert got2.len() == ref_ids.len()
+    for i in 0..ref_ids.len() { assert got2[i] == ref_ids[i] }
+    assert spec2.accepted_tokens < spec2.proposed_tokens
+}
+
+test "SpeculativeSession.step_round performs zero heap allocations" {
+    let target_buf = build_spec_gguf(32, 2, 64, 42)
+    let draft_buf = build_spec_gguf(32, 1, 64, 77)
+    let prompt: [u32; 2] = [3, 6]
+    let t = Session.from_gguf(target_buf, 64, SamplerConfig.greedy())?
+    let d = Session.from_gguf(draft_buf, 64, SamplerConfig.greedy())?
+    let spec = SpeculativeSession.new(move t, move d, 3)?
+    provide { Compute.Serial } {
+        let _ = spec.prefill_tokens(target_buf, draft_buf, prompt)?
+    }
+    let out_buf: [u32; 8] = [0u32; 8]
+    let total: u64 = 0
+    for _ in 0..4u64 {
+        let res = zero_alloc_spec_round(mut spec, target_buf, draft_buf, 12 - total, mut out_buf)?
+        total += res.emitted
+        if res.stop is .Some(_) || total >= 12 { break }
+    }
+    assert total > 0
+}

@@ -310,6 +310,22 @@ pub fn ll_pos(handle: u64) -> i32 {
     ws.session.pos.to_i32()
 }
 
+/// Returns packed grammar-guided sparse `lm_head` telemetry:
+/// `(skip_pct_x10 << 32) | (last_allowed_tokens & 0xffff_ffff)`, or `0` if invalid/unused.
+@export("ll_sparse_stats")
+pub fn ll_sparse_stats(handle: u64) -> u64 {
+    let .Some(ws) = std.hot.try_box_take<WasmSession>(handle) else { return 0u64 }
+    defer { let _ = std.hot.try_box_put<WasmSession>(handle, move ws) }
+    let total = ws.session.lm_head_rows_computed + ws.session.lm_head_rows_skipped
+    let skip_x10: u64 = if total > 0 {
+        (ws.session.lm_head_rows_skipped * 1000) / total
+    } else {
+        0u64
+    }
+    let allowed = ws.session.last_allowed_tokens & 0xffff_ffffu64
+    (skip_x10 << 32) | allowed
+}
+
 /// Keep-alive anchor for `--emit cdylib` builds so every `ll_*` export is retained in `llama.wasm`.
 @export("ll_root")
 pub fn root(flag: u32) -> u32 {
@@ -332,6 +348,7 @@ pub fn root(flag: u32) -> u32 {
         let _ = ll_prefill_chat(h, one, one)
         let _ = ll_step(h, mut out)
         let _ = ll_pos(h)
+        let _ = ll_sparse_stats(h)
         ll_free(h)
     }
     ROOT_MAGIC

@@ -5,16 +5,20 @@
 /// (enforced by `@budget(max_heap_allocs: 0)` in `core/transformer_tests.blood`).
 namespace llama.core
 
-/// Controls whether `forward_token` runs the final vocabulary projection (`lm_head`).
+/// Controls whether `forward_token` runs the final RMSNorm and/or vocabulary projection (`lm_head`).
 ///
-/// Use `.Prefill` for intermediate prompt tokens (updates KV cache only, skipping the expensive
-/// `n_vocab x n_embd` classifier projection) and `.Decode` for the final prompt token and every
-/// autoregressive decode step.
+/// - `.Prefill`: updates KV cache only (skips final RMSNorm and `lm_head`; used for intermediate
+///   prompt tokens and grammar-forced single-token fast-forward steps).
+/// - `.Hidden`: updates KV cache and computes final RMSNorm into `s.xb` (skips dense `lm_head` so
+///   grammar-guided sparse `lm_head` can project only allowed vocabulary rows).
+/// - `.Decode`: full forward pass including final RMSNorm and dense `lm_head` into `s.logits`.
 @derive(Copy, Eq, Show)
 pub enum ForwardMode {
-    /// Update KV cache only; `s.logits` is not computed.
+    /// Update KV cache only; `s.xb` and `s.logits` are not updated.
     Prefill,
-    /// Full forward pass including final RMSNorm and `lm_head` logits into `s.logits`.
+    /// Update KV cache and write final RMSNorm hidden state into `s.xb`, skipping `lm_head`.
+    Hidden,
+    /// Full forward pass including final RMSNorm and dense `lm_head` logits into `s.logits`.
     Decode,
 }
 
@@ -77,37 +81,26 @@ pub fn forward_token(
         apply_rope(mut s.qkv[0..q_end], config.n_heads, config.head_dim, config.rope_dim, config.rope_style, cos_row, sin_row)
         apply_rope(mut s.qkv[q_end..k_end], config.n_kv_heads, config.head_dim, config.rope_dim, config.rope_style, cos_row, sin_row)
 
-        // 2c. Store K and V into the F16 KV cache at `(l, pos)`.
+        // 2c. Store K and V into the F16 KV cache at `(l, pos)` (4-lane SIMD f32->f16).
         let kv_slot = kv.slot_offset(l, pos)
-        for i in 0..config.kv_dim {
-            kv.keys[kv_slot + i] = s.qkv[q_end + i].to_f16()
-            kv.values[kv_slot + i] = s.qkv[k_end + i].to_f16()
-        }
+        store_f32_as_f16(mut kv.keys[kv_slot..kv_slot + config.kv_dim], s.qkv[q_end..k_end])
+        store_f32_as_f16(mut kv.values[kv_slot..kv_slot + config.kv_dim], s.qkv[k_end..v_end])
 
-        // 2d. Grouped-Query Attention across all query heads (hardware f16x4 FMA).
+        // 2d. 1-pass online streaming FlashAttention parallelized across query heads.
         let layer_kv_base = l * kv.max_seq_len * kv.kv_dim
-        let seq_len = pos + 1
-        for h in 0..config.n_heads {
-            let kv_h = h / gqa_ratio
-            let q_off = h * config.head_dim
-            let kv_h_off = kv_h * config.head_dim
-            let att_off = h * config.max_seq_len
-            let q_head = s.qkv[q_off..q_off + config.head_dim]
-
-            for t in 0..seq_len {
-                let k_off = layer_kv_base + t * kv.kv_dim + kv_h_off
-                s.att[att_off + t] = dot_f32_f16(q_head, kv.keys[k_off..k_off + config.head_dim]) * inv_sqrt_head
-            }
-            softmax_inplace(mut s.att[att_off..att_off + seq_len])
-
-            for d in 0..config.head_dim {
-                s.xb2[q_off + d] = 0.0
-            }
-            for t in 0..seq_len {
-                let v_off = layer_kv_base + t * kv.kv_dim + kv_h_off
-                axpy_f16(mut s.xb2[q_off..q_off + config.head_dim], s.att[att_off + t], kv.values[v_off..v_off + config.head_dim])
-            }
-        }
+        Compute.attention(
+            mut s.xb2[0..config.q_dim],
+            s.qkv[0..q_end],
+            kv.keys,
+            kv.values,
+            layer_kv_base,
+            kv.kv_dim,
+            pos + 1,
+            config.n_heads,
+            config.head_dim,
+            gqa_ratio,
+            inv_sqrt_head,
+        )
 
         // 2e. Attention output projection + residual connection.
         quantize_for_weight(s.xb2[0..config.q_dim], lw.wo.quant, mut s.q8_act)
@@ -124,10 +117,12 @@ pub fn forward_token(
         residual_add(mut s.x, s.xb)
     }
 
-    // 3. Final RMSNorm + vocabulary logits (skipped during `.Prefill`).
-    if mode == .Decode {
+    // 3. Final RMSNorm (`.Hidden`/`.Decode`) + dense vocabulary logits (`.Decode` only).
+    if mode != .Prefill {
         rms_norm(mut s.xb, s.x, weights.output_norm, data, config.rms_norm_eps)
-        quantize_for_weight(s.xb, weights.output.quant, mut s.q8_act)
-        Compute.matvec(mut s.logits, weights.output, data, s.xb, s.q8_act)
+        if mode == .Decode {
+            quantize_for_weight(s.xb, weights.output.quant, mut s.q8_act)
+            Compute.matvec(mut s.logits, weights.output, data, s.xb, s.q8_act)
+        }
     }
 }

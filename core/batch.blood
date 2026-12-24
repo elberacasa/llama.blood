@@ -15,7 +15,6 @@ pub struct BatchScratch {
     pub k: Vec<f32>,
     pub v: Vec<f32>,
     pub hb: Vec<f32>,
-    pub hb2: Vec<f32>,
     pub gemm_tmp: Vec<f32>,
     pub q8_batch: Q8ActBatch,
 }
@@ -24,7 +23,8 @@ pub struct BatchScratch {
 pub fn BatchScratch.new(config: ModelConfig) -> BatchScratch {
     let cap = PREFILL_BATCH_CAP
     let max_cols = std.num.max(config.n_embd, std.num.max(config.q_dim, config.n_ff))
-    let max_out = std.num.max(config.n_embd, std.num.max(config.q_dim, std.num.max(config.kv_dim, config.n_ff)))
+    let qkv_dim = config.q_dim + 2 * config.kv_dim
+    let max_out = std.num.max(config.n_embd, std.num.max(qkv_dim, config.n_ff))
     let xb2_stride = std.num.max(config.n_embd, config.q_dim)
     BatchScratch {
         cap,
@@ -35,7 +35,6 @@ pub fn BatchScratch.new(config: ModelConfig) -> BatchScratch {
         k: Vec.filled<f32>(cap * config.kv_dim, 0.0),
         v: Vec.filled<f32>(cap * config.kv_dim, 0.0),
         hb: Vec.filled<f32>(cap * config.n_ff, 0.0),
-        hb2: Vec.filled<f32>(cap * config.n_ff, 0.0),
         gemm_tmp: Vec.filled<f32>(cap * max_out, 0.0),
         q8_batch: Q8ActBatch.new(cap, max_cols),
     }
@@ -56,27 +55,20 @@ priv fn project_batch(
     transpose_rows_to_tokens(gemm_tmp[0..n_out], w.rows, batch, mut dst[0..n_out])
 }
 
-/// Executes a causal batched forward pass for `tokens` (`1..=PREFILL_BATCH_CAP`) starting at `pos0`.
-///
-/// Updates the KV cache for `pos0 .. pos0 + tokens.len()`. When `mode == .Decode`, computes
-/// final logits into `s.logits` for the final token `tokens[batch - 1]`. Zero heap allocations.
-pub fn forward_batch(
+/// Runs embeddings and all `n_layers` transformer blocks for `tokens[0..batch]` at `pos0`,
+/// leaving the post-layer hidden states in `bs.x[0..batch * n_embd]` (zero heap allocations).
+priv fn forward_batch_layers(
     config: ModelConfig,
     weights: ModelWeights,
     data: [u8],
     mut kv: KvCache,
-    mut s: ScratchState,
+    s: ScratchState,
     mut bs: BatchScratch,
     tokens: [u32],
     pos0: u64,
-    mode: ForwardMode,
 ) needs { Compute } fails { Error } {
     let batch = tokens.len()
     if batch == 0 { return }
-    if batch == 1 {
-        forward_token(config, weights, data, mut kv, mut s, tokens[0], pos0, mode)?
-        return
-    }
     if batch > bs.cap {
         fail .InvalidConfig { detail: "batch exceeds BatchScratch.cap" }
     }
@@ -129,11 +121,24 @@ pub fn forward_batch(
             lw.wv.quant,
             mut bs.q8_batch,
         )
-        project_batch(lw.wq, data, bs.xb[0..batch * n_embd], bs.q8_batch, batch, mut bs.gemm_tmp, mut bs.q)
-        project_batch(lw.wk, data, bs.xb[0..batch * n_embd], bs.q8_batch, batch, mut bs.gemm_tmp, mut bs.k)
-        project_batch(lw.wv, data, bs.xb[0..batch * n_embd], bs.q8_batch, batch, mut bs.gemm_tmp, mut bs.v)
+        let qkv_elems = (q_dim + 2 * kv_dim) * batch
+        Compute.gemm_qkv(
+            mut bs.gemm_tmp[0..qkv_elems],
+            lw.wq,
+            lw.wk,
+            lw.wv,
+            data,
+            bs.xb[0..batch * n_embd],
+            bs.q8_batch,
+            batch,
+        )
+        let q_elems = q_dim * batch
+        let kv_elems = kv_dim * batch
+        transpose_rows_to_tokens(bs.gemm_tmp[0..q_elems], q_dim, batch, mut bs.q[0..q_elems])
+        transpose_rows_to_tokens(bs.gemm_tmp[q_elems..q_elems + kv_elems], kv_dim, batch, mut bs.k[0..kv_elems])
+        transpose_rows_to_tokens(bs.gemm_tmp[q_elems + kv_elems..qkv_elems], kv_dim, batch, mut bs.v[0..kv_elems])
 
-        // 2b. Optional QKV biases, optional Qwen3 QK-norm, RoPE, and KV cache store per token.
+        // 2b. Optional QKV biases, optional Qwen3 QK-norm, RoPE, and SIMD F16 KV cache store.
         for b in 0..batch {
             let pos = pos0 + b
             let q_lo = b * q_dim
@@ -156,48 +161,33 @@ pub fn forward_batch(
             apply_rope(mut bs.k[kv_lo..kv_lo + kv_dim], config.n_kv_heads, config.head_dim, config.rope_dim, config.rope_style, cos_row, sin_row)
 
             let kv_slot = kv.slot_offset(l, pos)
-            for i in 0..kv_dim {
-                kv.keys[kv_slot + i] = bs.k[kv_lo + i].to_f16()
-                kv.values[kv_slot + i] = bs.v[kv_lo + i].to_f16()
-            }
+            store_f32_as_f16(mut kv.keys[kv_slot..kv_slot + kv_dim], bs.k[kv_lo..kv_lo + kv_dim])
+            store_f32_as_f16(mut kv.values[kv_slot..kv_slot + kv_dim], bs.v[kv_lo..kv_lo + kv_dim])
         }
 
-        // 2c. Causal Grouped-Query Attention for each token `b` attending to `0 ..= pos0 + b`.
+        // 2c. Multi-core causal 1-pass FlashAttention across all `(batch, head)` pairs.
         let layer_kv_base = l * kv.max_seq_len * kv.kv_dim
-        for b in 0..batch {
-            let seq_len = pos0 + b + 1
-            let q_lo = b * q_dim
-            let o_lo = b * q_dim
-            for h in 0..config.n_heads {
-                let kv_h = h / gqa_ratio
-                let q_off = q_lo + h * config.head_dim
-                let o_off = o_lo + h * config.head_dim
-                let kv_h_off = kv_h * config.head_dim
-                let att_off = h * config.max_seq_len
-                let q_head = bs.q[q_off..q_off + config.head_dim]
-
-                for t in 0..seq_len {
-                    let k_off = layer_kv_base + t * kv.kv_dim + kv_h_off
-                    s.att[att_off + t] = dot_f32_f16(q_head, kv.keys[k_off..k_off + config.head_dim]) * inv_sqrt_head
-                }
-                softmax_inplace(mut s.att[att_off..att_off + seq_len])
-
-                for d in 0..config.head_dim {
-                    bs.xb2[o_off + d] = 0.0
-                }
-                for t in 0..seq_len {
-                    let v_off = layer_kv_base + t * kv.kv_dim + kv_h_off
-                    axpy_f16(mut bs.xb2[o_off..o_off + config.head_dim], s.att[att_off + t], kv.values[v_off..v_off + config.head_dim])
-                }
-            }
-        }
+        Compute.attention_batch(
+            mut bs.xb2[0..batch * q_dim],
+            bs.q[0..batch * q_dim],
+            kv.keys,
+            kv.values,
+            layer_kv_base,
+            kv.kv_dim,
+            pos0,
+            batch,
+            config.n_heads,
+            config.head_dim,
+            gqa_ratio,
+            inv_sqrt_head,
+        )
 
         // 2d. Output projection + residual across all `batch` tokens.
         quantize_batch_for_weight(bs.xb2[0..batch * q_dim], batch, q_dim, lw.wo.quant, mut bs.q8_batch)
         project_batch(lw.wo, data, bs.xb2[0..batch * q_dim], bs.q8_batch, batch, mut bs.gemm_tmp, mut bs.xb)
         residual_add(mut bs.x[0..batch * n_embd], bs.xb[0..batch * n_embd])
 
-        // 2e. Pre-FFN RMSNorm + batched SwiGLU MLP + residual.
+        // 2e. Pre-FFN RMSNorm + fused batched SwiGLU MLP + residual (1 dispatch, no hb2).
         for b in 0..batch {
             rms_norm(
                 mut bs.xb[b * n_embd..(b + 1) * n_embd],
@@ -215,20 +205,109 @@ pub fn forward_batch(
             lw.w_up.quant,
             mut bs.q8_batch,
         )
-        project_batch(lw.w_gate, data, bs.xb[0..batch * n_embd], bs.q8_batch, batch, mut bs.gemm_tmp, mut bs.hb)
-        project_batch(lw.w_up, data, bs.xb[0..batch * n_embd], bs.q8_batch, batch, mut bs.gemm_tmp, mut bs.hb2)
-        swiglu_inplace(mut bs.hb[0..batch * n_ff], bs.hb2[0..batch * n_ff])
+        let ff_elems = n_ff * batch
+        Compute.gemm_swiglu(
+            mut bs.gemm_tmp[0..ff_elems],
+            lw.w_gate,
+            lw.w_up,
+            data,
+            bs.xb[0..batch * n_embd],
+            bs.q8_batch,
+            batch,
+        )
+        transpose_rows_to_tokens(bs.gemm_tmp[0..ff_elems], n_ff, batch, mut bs.hb[0..ff_elems])
 
         quantize_batch_for_weight(bs.hb[0..batch * n_ff], batch, n_ff, lw.w_down.quant, mut bs.q8_batch)
         project_batch(lw.w_down, data, bs.hb[0..batch * n_ff], bs.q8_batch, batch, mut bs.gemm_tmp, mut bs.xb)
         residual_add(mut bs.x[0..batch * n_embd], bs.xb[0..batch * n_embd])
     }
+}
 
-    // 3. Final RMSNorm + lm_head ONLY on the last token of the batch.
-    if mode == .Decode {
+/// Executes a causal batched forward pass for `tokens` (`1..=PREFILL_BATCH_CAP`) starting at `pos0`.
+///
+/// Updates the KV cache for `pos0 .. pos0 + tokens.len()`. When `mode == .Decode`, computes
+/// final logits into `s.logits` for the final token `tokens[batch - 1]`. Zero heap allocations.
+pub fn forward_batch(
+    config: ModelConfig,
+    weights: ModelWeights,
+    data: [u8],
+    mut kv: KvCache,
+    mut s: ScratchState,
+    mut bs: BatchScratch,
+    tokens: [u32],
+    pos0: u64,
+    mode: ForwardMode,
+) needs { Compute } fails { Error } {
+    let batch = tokens.len()
+    if batch == 0 { return }
+    if batch == 1 {
+        forward_token(config, weights, data, mut kv, mut s, tokens[0], pos0, mode)?
+        return
+    }
+    forward_batch_layers(config, weights, data, mut kv, s, mut bs, tokens, pos0)?
+
+    // 3. Final RMSNorm (`.Hidden`/`.Decode`) + dense `lm_head` ONLY on the last token of the batch.
+    if mode != .Prefill {
+        let n_embd = config.n_embd
         let last_lo = (batch - 1) * n_embd
         rms_norm(mut s.xb, bs.x[last_lo..last_lo + n_embd], weights.output_norm, data, config.rms_norm_eps)
-        quantize_for_weight(s.xb, weights.output.quant, mut s.q8_act)
-        Compute.matvec(mut s.logits, weights.output, data, s.xb, s.q8_act)
+        if mode == .Decode {
+            quantize_for_weight(s.xb, weights.output.quant, mut s.q8_act)
+            Compute.matvec(mut s.logits, weights.output, data, s.xb, s.q8_act)
+        }
     }
+}
+
+/// Executes a causal batched forward pass for `tokens` (`1..=PREFILL_BATCH_CAP`) starting at `pos0`
+/// and computes vocabulary logits for **every** token `b in 0..batch` in a single weight-reusing
+/// `Compute.gemm` pass over `weights.output`, writing token-major `[batch, n_vocab]` logits into
+/// `out_logits`. Used by lossless speculative decoding verification with zero heap allocations.
+pub fn forward_batch_logits(
+    config: ModelConfig,
+    weights: ModelWeights,
+    data: [u8],
+    mut kv: KvCache,
+    mut s: ScratchState,
+    mut bs: BatchScratch,
+    tokens: [u32],
+    pos0: u64,
+    mut gemm_logits: [f32],
+    mut out_logits: [f32],
+) needs { Compute } fails { Error } {
+    let batch = tokens.len()
+    if batch == 0 { return }
+    let n_vocab = config.n_vocab
+    let total_logits = batch * n_vocab
+    if gemm_logits.len() < total_logits || out_logits.len() < total_logits {
+        fail .InvalidConfig { detail: "forward_batch_logits output buffer too small" }
+    }
+    if batch == 1 {
+        forward_token(config, weights, data, mut kv, mut s, tokens[0], pos0, .Decode)?
+        for v in 0..n_vocab {
+            out_logits[v] = s.logits[v]
+        }
+        return
+    }
+    forward_batch_layers(config, weights, data, mut kv, s, mut bs, tokens, pos0)?
+
+    let n_embd = config.n_embd
+    for b in 0..batch {
+        rms_norm(
+            mut bs.xb[b * n_embd..(b + 1) * n_embd],
+            bs.x[b * n_embd..(b + 1) * n_embd],
+            weights.output_norm,
+            data,
+            config.rms_norm_eps,
+        )
+    }
+    quantize_batch_for_weight(bs.xb[0..batch * n_embd], batch, n_embd, weights.output.quant, mut bs.q8_batch)
+    Compute.gemm(
+        mut gemm_logits[0..total_logits],
+        weights.output,
+        data,
+        bs.xb[0..batch * n_embd],
+        bs.q8_batch,
+        batch,
+    )
+    transpose_rows_to_tokens(gemm_logits[0..total_logits], n_vocab, batch, mut out_logits[0..total_logits])
 }

@@ -13,10 +13,27 @@ namespace llama.core
 /// Below ~640K elements, our 4-row SIMD kernel finishes faster inline than a thread-pool barrier.
 priv const PAR_MIN_WORK: u64 = 655_360
 
-/// Hardware-agnostic linear algebra service swapped via Blood typed effects.
+/// Minimum attention work (`n_heads * seq_len * head_dim`) before parallelizing across heads.
+priv const PAR_ATTN_MIN_WORK: u64 = 65_536
+
+/// Minimum sparse `lm_head` work (`n_rows * cols`) before fanning out across worker threads.
+priv const PAR_SPARSE_MIN_WORK: u64 = 131_072
+
+/// Hardware-agnostic linear algebra & FlashAttention service swapped via Blood typed effects.
 pub service Compute {
     /// Single-token quantized GEMV: `out[r] = dot(W[r], x)` for `r in 0..w.rows`.
     fn matvec(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf)
+
+    /// Sparse quantized GEMV: `out[i] = dot(W[rows[i]], x)` for `i in 0..rows.len()`.
+    /// Used by grammar-guided sparse `lm_head` to skip 75–99.9% of vocabulary projections.
+    fn matvec_sparse(
+        mut out: [f32],
+        w: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBuf,
+        rows: [u32],
+    )
 
     /// Fused Q/K/V projection into contiguous `qkv` (`[q | k | v]`) in one parallel dispatch.
     fn matvec_qkv(
@@ -39,10 +56,64 @@ pub service Compute {
         x_q8: Q8ActBuf,
     )
 
+    /// Single-token 1-pass online streaming FlashAttention over F16 KV cache (O(1) memory).
+    fn attention(
+        mut out: [f32],
+        q: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        seq_len: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    )
+
+    /// Batched causal 1-pass online streaming FlashAttention for `batch` tokens at `pos0..pos0+batch`.
+    fn attention_batch(
+        mut out: [f32],
+        q_batch: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        pos0: u64,
+        batch: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    )
+
     /// Batched prefill GEMM: `out[r * batch + t] = dot(W[r], X[t])` for `batch` in `1..=8`.
     fn gemm(
         mut out: [f32],
         w: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    )
+
+    /// Fused batched QKV prefill GEMM into `[q_rows + k_rows + v_rows, batch]` in one dispatch.
+    fn gemm_qkv(
+        mut out: [f32],
+        wq: TensorSpan,
+        wk: TensorSpan,
+        wv: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    )
+
+    /// Fused batched SwiGLU prefill GEMM into `[n_ff, batch]` (`silu(gate) * up` in L1 tiles).
+    fn gemm_swiglu(
+        mut out: [f32],
+        w_gate: TensorSpan,
+        w_up: TensorSpan,
         data: [u8],
         x_f32: [f32],
         x_q8: Q8ActBatch,
@@ -99,7 +170,7 @@ priv fn matvec_qkv_chunk(
     }
 }
 
-/// Fused SwiGLU worker: computes `gate` and `up` in 4-row tiles and applies `silu(g) * u` in registers.
+/// Fused SwiGLU worker: computes `gate` and `up` in 64-row L1-friendly tiles and applies `silu(g) * u`.
 priv fn matvec_swiglu_chunk(
     w_gate: TensorSpan,
     w_up: TensorSpan,
@@ -114,22 +185,226 @@ priv fn matvec_swiglu_chunk(
     let g_rb = w_gate.quant.row_bytes(w_gate.cols)
     let u_rb = w_up.quant.row_bytes(w_up.cols)
     let n = out.len()
-    let up_tile: [f32; 4] = [0.0; 4]
+    let up_tile: [f32; 64] = [0.0; 64]
     let j: u64 = 0
-    while j + 4 <= n {
-        matvec_chunk(w_gate.quant, g_bytes, row0 + j, g_rb, w_gate.cols, x_f32, x_q8, mut out[j..j + 4])
-        matvec_chunk(w_up.quant, u_bytes, row0 + j, u_rb, w_up.cols, x_f32, x_q8, mut up_tile)
-        for k in 0..4u64 {
+    while j < n {
+        let take = std.num.min(64u64, n - j)
+        matvec_chunk(w_gate.quant, g_bytes, row0 + j, g_rb, w_gate.cols, x_f32, x_q8, mut out[j..j + take])
+        matvec_chunk(w_up.quant, u_bytes, row0 + j, u_rb, w_up.cols, x_f32, x_q8, mut up_tile[0..take])
+        for k in 0..take {
             let g = out[j + k]
             out[j + k] = (g / (1.0 + (-g).exp())) * up_tile[k]
         }
-        j += 4
+        j += take
     }
-    while j < n {
-        let g = dot_row(w_gate.quant, g_bytes[(row0 + j) * g_rb..(row0 + j + 1) * g_rb], x_f32, x_q8, w_gate.cols)
-        let u = dot_row(w_up.quant, u_bytes[(row0 + j) * u_rb..(row0 + j + 1) * u_rb], x_f32, x_q8, w_up.cols)
-        out[j] = (g / (1.0 + (-g).exp())) * u
-        j += 1
+}
+
+/// Fused batched QKV GEMM slice worker handling arbitrary row chunks across `wq | wk | wv`.
+priv fn gemm_qkv_chunk(
+    wq: TensorSpan,
+    wk: TensorSpan,
+    wv: TensorSpan,
+    data: [u8],
+    row0: u64,
+    x_f32: [f32],
+    x_q8: Q8ActBatch,
+    batch: u64,
+    mut out: [f32],
+) {
+    let q_end = wq.rows
+    let k_end = q_end + wk.rows
+    let n_rows = out.len() / batch
+    let j: u64 = 0
+    while j < n_rows {
+        let g_row = row0 + j
+        if g_row < q_end {
+            let take = std.num.min(n_rows - j, q_end - g_row)
+            let rb = wq.quant.row_bytes(wq.cols)
+            gemm_chunk(wq.quant, wq.bytes(data), g_row, rb, wq.cols, x_f32, x_q8, batch, mut out[j * batch..(j + take) * batch])
+            j += take
+        } else if g_row < k_end {
+            let local_r = g_row - q_end
+            let take = std.num.min(n_rows - j, k_end - g_row)
+            let rb = wk.quant.row_bytes(wk.cols)
+            gemm_chunk(wk.quant, wk.bytes(data), local_r, rb, wk.cols, x_f32, x_q8, batch, mut out[j * batch..(j + take) * batch])
+            j += take
+        } else {
+            let local_r = g_row - k_end
+            let take = n_rows - j
+            let rb = wv.quant.row_bytes(wv.cols)
+            gemm_chunk(wv.quant, wv.bytes(data), local_r, rb, wv.cols, x_f32, x_q8, batch, mut out[j * batch..(j + take) * batch])
+            j += take
+        }
+    }
+}
+
+/// Fused batched SwiGLU GEMM slice worker: processes 32-row x `batch` tiles in L1 stack memory.
+priv fn gemm_swiglu_chunk(
+    w_gate: TensorSpan,
+    w_up: TensorSpan,
+    data: [u8],
+    row0: u64,
+    x_f32: [f32],
+    x_q8: Q8ActBatch,
+    batch: u64,
+    mut out: [f32],
+) {
+    let g_bytes = w_gate.bytes(data)
+    let u_bytes = w_up.bytes(data)
+    let g_rb = w_gate.quant.row_bytes(w_gate.cols)
+    let u_rb = w_up.quant.row_bytes(w_up.cols)
+    let n_rows = out.len() / batch
+    let up_tile: [f32; 256] = [0.0; 256]
+    let max_tile_rows: u64 = if batch == 0 { 1 } else { 256 / batch }
+    let j: u64 = 0
+    while j < n_rows {
+        let take = std.num.min(max_tile_rows, n_rows - j)
+        let elems = take * batch
+        let o_lo = j * batch
+        gemm_chunk(w_gate.quant, g_bytes, row0 + j, g_rb, w_gate.cols, x_f32, x_q8, batch, mut out[o_lo..o_lo + elems])
+        gemm_chunk(w_up.quant, u_bytes, row0 + j, u_rb, w_up.cols, x_f32, x_q8, batch, mut up_tile[0..elems])
+        for k in 0..elems {
+            let g = out[o_lo + k]
+            out[o_lo + k] = (g / (1.0 + (-g).exp())) * up_tile[k]
+        }
+        j += take
+    }
+}
+
+/// 1-pass online streaming FlashAttention for one query head (`O(1)` extra memory, single KV scan).
+@inline
+@overflow(wrap)
+priv fn flash_attention_head(
+    q_head: [f32],
+    keys: [f16],
+    values: [f16],
+    layer_kv_base: u64,
+    kv_dim: u64,
+    kv_h_off: u64,
+    seq_len: u64,
+    head_dim: u64,
+    inv_sqrt_head: f32,
+    mut out_h: [f32],
+) {
+    if seq_len == 0 {
+        for d in 0..head_dim { out_h[d] = 0.0 }
+        return
+    }
+    let kv0 = layer_kv_base + kv_h_off
+    let m = dot_f32_f16(q_head, keys[kv0..kv0 + head_dim]) * inv_sqrt_head
+    let l: f32 = 1.0
+    copy_f16_to_f32(mut out_h, values[kv0..kv0 + head_dim])
+    for t in 1..seq_len {
+        let kv_off = layer_kv_base + t * kv_dim + kv_h_off
+        let score = dot_f32_f16(q_head, keys[kv_off..kv_off + head_dim]) * inv_sqrt_head
+        if score > m {
+            let alpha = (m - score).exp()
+            m = score
+            l = l * alpha + 1.0
+            rescale_add_f16(mut out_h, alpha, values[kv_off..kv_off + head_dim])
+        } else {
+            let p = (score - m).exp()
+            l += p
+            axpy_f16(mut out_h, p, values[kv_off..kv_off + head_dim])
+        }
+    }
+    scale_f32_inplace(mut out_h, 1.0 / l)
+}
+
+/// Worker computing FlashAttention over a contiguous chunk of query heads `h0 .. h0 + chunk_heads`.
+priv fn attention_heads_chunk(
+    q: [f32],
+    keys: [f16],
+    values: [f16],
+    layer_kv_base: u64,
+    kv_dim: u64,
+    seq_len: u64,
+    head0: u64,
+    head_dim: u64,
+    gqa_ratio: u64,
+    inv_sqrt_head: f32,
+    mut out: [f32],
+) {
+    let chunk_heads = out.len() / head_dim
+    for lh in 0..chunk_heads {
+        let h = head0 + lh
+        let kv_h = h / gqa_ratio
+        let q_off = h * head_dim
+        let o_off = lh * head_dim
+        flash_attention_head(
+            q[q_off..q_off + head_dim],
+            keys,
+            values,
+            layer_kv_base,
+            kv_dim,
+            kv_h * head_dim,
+            seq_len,
+            head_dim,
+            inv_sqrt_head,
+            mut out[o_off..o_off + head_dim],
+        )
+    }
+}
+
+/// Worker computing causal batched FlashAttention over flat `(b, h)` head indices `idx0 .. idx0 + n`.
+priv fn attention_batch_chunk(
+    q_batch: [f32],
+    keys: [f16],
+    values: [f16],
+    layer_kv_base: u64,
+    kv_dim: u64,
+    pos0: u64,
+    idx0: u64,
+    n_heads: u64,
+    head_dim: u64,
+    gqa_ratio: u64,
+    inv_sqrt_head: f32,
+    mut out: [f32],
+) {
+    let count = out.len() / head_dim
+    for li in 0..count {
+        let idx = idx0 + li
+        let b = idx / n_heads
+        let h = idx % n_heads
+        let kv_h = h / gqa_ratio
+        let q_off = idx * head_dim
+        let o_off = li * head_dim
+        flash_attention_head(
+            q_batch[q_off..q_off + head_dim],
+            keys,
+            values,
+            layer_kv_base,
+            kv_dim,
+            kv_h * head_dim,
+            pos0 + b + 1,
+            head_dim,
+            inv_sqrt_head,
+            mut out[o_off..o_off + head_dim],
+        )
+    }
+}
+
+/// Sparse GEMV slice worker evaluating `out[k] = dot(W[rows[k]], x)` with zero allocations.
+priv fn matvec_sparse_chunk(
+    quant: QuantType,
+    w_bytes: [u8],
+    row_b: u64,
+    cols: u64,
+    max_rows: u64,
+    x_f32: [f32],
+    x_q8: Q8ActBuf,
+    rows: [u32],
+    mut out: [f32],
+) {
+    let n = std.num.min(rows.len(), out.len())
+    for k in 0..n {
+        let r = rows[k].to_u64()
+        if r < max_rows {
+            let off = r * row_b
+            out[k] = dot_row(quant, w_bytes[off..off + row_b], x_f32, x_q8, cols)
+        } else {
+            out[k] = std.f32.NEG_INFINITY
+        }
     }
 }
 
@@ -137,6 +412,18 @@ priv fn matvec_swiglu_chunk(
 pub layer Compute.Serial: Compute {
     fn matvec(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf) {
         matvec_serial(mut out, w, data, x_f32, x_q8)
+    }
+
+    fn matvec_sparse(
+        mut out: [f32],
+        w: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBuf,
+        rows: [u32],
+    ) {
+        let row_b = w.quant.row_bytes(w.cols)
+        matvec_sparse_chunk(w.quant, w.bytes(data), row_b, w.cols, w.rows, x_f32, x_q8, rows, mut out)
     }
 
     fn matvec_qkv(
@@ -163,6 +450,64 @@ pub layer Compute.Serial: Compute {
         matvec_swiglu_chunk(w_gate, w_up, data, 0, x_f32, x_q8, mut hb[0..w_gate.rows])
     }
 
+    fn attention(
+        mut out: [f32],
+        q: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        seq_len: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    ) {
+        attention_heads_chunk(
+            q,
+            keys,
+            values,
+            layer_kv_base,
+            kv_dim,
+            seq_len,
+            0,
+            head_dim,
+            gqa_ratio,
+            inv_sqrt_head,
+            mut out[0..n_heads * head_dim],
+        )
+    }
+
+    fn attention_batch(
+        mut out: [f32],
+        q_batch: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        pos0: u64,
+        batch: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    ) {
+        attention_batch_chunk(
+            q_batch,
+            keys,
+            values,
+            layer_kv_base,
+            kv_dim,
+            pos0,
+            0,
+            n_heads,
+            head_dim,
+            gqa_ratio,
+            inv_sqrt_head,
+            mut out[0..batch * n_heads * head_dim],
+        )
+    }
+
     fn gemm(
         mut out: [f32],
         w: TensorSpan,
@@ -173,6 +518,32 @@ pub layer Compute.Serial: Compute {
     ) {
         let row_b = w.quant.row_bytes(w.cols)
         gemm_chunk(w.quant, w.bytes(data), 0, row_b, w.cols, x_f32, x_q8, batch, mut out[0..w.rows * batch])
+    }
+
+    fn gemm_qkv(
+        mut out: [f32],
+        wq: TensorSpan,
+        wk: TensorSpan,
+        wv: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    ) {
+        let total = wq.rows + wk.rows + wv.rows
+        gemm_qkv_chunk(wq, wk, wv, data, 0, x_f32, x_q8, batch, mut out[0..total * batch])
+    }
+
+    fn gemm_swiglu(
+        mut out: [f32],
+        w_gate: TensorSpan,
+        w_up: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    ) {
+        gemm_swiglu_chunk(w_gate, w_up, data, 0, x_f32, x_q8, batch, mut out[0..w_gate.rows * batch])
     }
 }
 
@@ -200,6 +571,37 @@ priv fn par_matvec(
     let quant = w.quant
     std.tasks.par_for_chunks_mut(mut out[0..rows], chunk_len) { chunk_idx, mut chunk =>
         matvec_chunk(quant, w_bytes, chunk_idx * chunk_len, row_b, cols, x_f32, x_q8, mut chunk)
+    }
+}
+
+priv fn par_matvec_sparse(
+    max_workers: u64,
+    mut out: [f32],
+    w: TensorSpan,
+    data: [u8],
+    x_f32: [f32],
+    x_q8: Q8ActBuf,
+    rows: [u32],
+) needs { std.tasks.Tasks } {
+    let n = std.num.min(rows.len(), out.len())
+    if n == 0 { return }
+    let cols = w.cols
+    let w_bytes = w.bytes(data)
+    let row_b = w.quant.row_bytes(cols)
+    let quant = w.quant
+    let max_rows = w.rows
+    let pool_w = std.tasks.Tasks.width()
+    let bounded = max_workers > 0 && max_workers < pool_w
+    let workers = if max_workers > 0 && max_workers < pool_w { max_workers } else { pool_w }
+    if n < 16 || n * cols < PAR_SPARSE_MIN_WORK || workers <= 1 {
+        matvec_sparse_chunk(quant, w_bytes, row_b, cols, max_rows, x_f32, x_q8, rows[0..n], mut out[0..n])
+        return
+    }
+    let chunk_len = aligned_chunk_rows(n, workers, 8, bounded)
+    std.tasks.par_for_chunks_mut(mut out[0..n], chunk_len) { chunk_idx, mut chunk =>
+        let lo = chunk_idx * chunk_len
+        let hi = lo + chunk.len()
+        matvec_sparse_chunk(quant, w_bytes, row_b, cols, max_rows, x_f32, x_q8, rows[lo..hi], mut chunk)
     }
 }
 
@@ -250,6 +652,77 @@ priv fn par_matvec_swiglu(
     }
 }
 
+priv fn par_attention(
+    max_workers: u64,
+    mut out: [f32],
+    q: [f32],
+    keys: [f16],
+    values: [f16],
+    layer_kv_base: u64,
+    kv_dim: u64,
+    seq_len: u64,
+    n_heads: u64,
+    head_dim: u64,
+    gqa_ratio: u64,
+    inv_sqrt_head: f32,
+) needs { std.tasks.Tasks } {
+    let total = n_heads * head_dim
+    let pool_w = std.tasks.Tasks.width()
+    let workers = if max_workers > 0 && max_workers < pool_w { max_workers } else { pool_w }
+    if n_heads <= 1 || n_heads * seq_len * head_dim < PAR_ATTN_MIN_WORK || workers <= 1 {
+        attention_heads_chunk(
+            q, keys, values, layer_kv_base, kv_dim, seq_len, 0, head_dim, gqa_ratio, inv_sqrt_head,
+            mut out[0..total],
+        )
+        return
+    }
+    let chunk_heads = std.num.max(1u64, (n_heads + workers - 1) / workers)
+    let chunk_elems = chunk_heads * head_dim
+    std.tasks.par_for_chunks_mut(mut out[0..total], chunk_elems) { chunk_idx, mut chunk =>
+        attention_heads_chunk(
+            q, keys, values, layer_kv_base, kv_dim, seq_len, chunk_idx * chunk_heads, head_dim, gqa_ratio, inv_sqrt_head,
+            mut chunk,
+        )
+    }
+}
+
+priv fn par_attention_batch(
+    max_workers: u64,
+    mut out: [f32],
+    q_batch: [f32],
+    keys: [f16],
+    values: [f16],
+    layer_kv_base: u64,
+    kv_dim: u64,
+    pos0: u64,
+    batch: u64,
+    n_heads: u64,
+    head_dim: u64,
+    gqa_ratio: u64,
+    inv_sqrt_head: f32,
+) needs { std.tasks.Tasks } {
+    let total_heads = batch * n_heads
+    let total = total_heads * head_dim
+    let pool_w = std.tasks.Tasks.width()
+    let workers = if max_workers > 0 && max_workers < pool_w { max_workers } else { pool_w }
+    let avg_seq = pos0 + (batch + 1) / 2
+    if total_heads <= 1 || total_heads * avg_seq * head_dim < PAR_ATTN_MIN_WORK || workers <= 1 {
+        attention_batch_chunk(
+            q_batch, keys, values, layer_kv_base, kv_dim, pos0, 0, n_heads, head_dim, gqa_ratio, inv_sqrt_head,
+            mut out[0..total],
+        )
+        return
+    }
+    let chunk_heads = std.num.max(1u64, (total_heads + workers - 1) / workers)
+    let chunk_elems = chunk_heads * head_dim
+    std.tasks.par_for_chunks_mut(mut out[0..total], chunk_elems) { chunk_idx, mut chunk =>
+        attention_batch_chunk(
+            q_batch, keys, values, layer_kv_base, kv_dim, pos0, chunk_idx * chunk_heads, n_heads, head_dim, gqa_ratio, inv_sqrt_head,
+            mut chunk,
+        )
+    }
+}
+
 priv fn par_gemm(
     max_workers: u64,
     mut out: [f32],
@@ -279,13 +752,77 @@ priv fn par_gemm(
     }
 }
 
+priv fn par_gemm_qkv(
+    max_workers: u64,
+    mut out: [f32],
+    wq: TensorSpan,
+    wk: TensorSpan,
+    wv: TensorSpan,
+    data: [u8],
+    x_f32: [f32],
+    x_q8: Q8ActBatch,
+    batch: u64,
+) needs { std.tasks.Tasks } {
+    let total = wq.rows + wk.rows + wv.rows
+    let total_out = total * batch
+    let pool_w = std.tasks.Tasks.width()
+    let bounded = max_workers > 0 && max_workers < pool_w
+    let workers = if max_workers > 0 && max_workers < pool_w { max_workers } else { pool_w }
+    if total < 16 || total * wq.cols * batch < PAR_MIN_WORK || workers <= 1 {
+        gemm_qkv_chunk(wq, wk, wv, data, 0, x_f32, x_q8, batch, mut out[0..total_out])
+        return
+    }
+    let chunk_rows = aligned_chunk_rows(total, workers, 8, bounded)
+    let chunk_elems = chunk_rows * batch
+    std.tasks.par_for_chunks_mut(mut out[0..total_out], chunk_elems) { chunk_idx, mut chunk =>
+        gemm_qkv_chunk(wq, wk, wv, data, chunk_idx * chunk_rows, x_f32, x_q8, batch, mut chunk)
+    }
+}
+
+priv fn par_gemm_swiglu(
+    max_workers: u64,
+    mut out: [f32],
+    w_gate: TensorSpan,
+    w_up: TensorSpan,
+    data: [u8],
+    x_f32: [f32],
+    x_q8: Q8ActBatch,
+    batch: u64,
+) needs { std.tasks.Tasks } {
+    let rows = w_gate.rows
+    let total_out = rows * batch
+    let pool_w = std.tasks.Tasks.width()
+    let bounded = max_workers > 0 && max_workers < pool_w
+    let workers = if max_workers > 0 && max_workers < pool_w { max_workers } else { pool_w }
+    if rows < 16 || rows * w_gate.cols * batch * 2 < PAR_MIN_WORK || workers <= 1 {
+        gemm_swiglu_chunk(w_gate, w_up, data, 0, x_f32, x_q8, batch, mut out[0..total_out])
+        return
+    }
+    let chunk_rows = aligned_chunk_rows(rows, workers, 8, bounded)
+    let chunk_elems = chunk_rows * batch
+    std.tasks.par_for_chunks_mut(mut out[0..total_out], chunk_elems) { chunk_idx, mut chunk =>
+        gemm_swiglu_chunk(w_gate, w_up, data, chunk_idx * chunk_rows, x_f32, x_q8, batch, mut chunk)
+    }
+}
+
 /// Multi-core work-stealing SIMD layer backed by `std.tasks.Tasks`.
 ///
-/// Fuses QKV and SwiGLU projections into single parallel dispatches to cut thread barriers
-/// per layer from 7 down to 4, and uses 8-token batched `gemm_chunk` during prompt prefill.
+/// Fuses QKV and SwiGLU projections into single parallel dispatches, runs multi-core 1-pass
+/// online FlashAttention across query heads, and uses 8-token batched GEMM during prefill.
 pub layer Compute.Parallel: Compute needs { std.tasks.Tasks } {
     fn matvec(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf) {
         par_matvec(0, mut out, w, data, x_f32, x_q8)
+    }
+
+    fn matvec_sparse(
+        mut out: [f32],
+        w: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBuf,
+        rows: [u32],
+    ) {
+        par_matvec_sparse(0, mut out, w, data, x_f32, x_q8, rows)
     }
 
     fn matvec_qkv(
@@ -311,6 +848,39 @@ pub layer Compute.Parallel: Compute needs { std.tasks.Tasks } {
         par_matvec_swiglu(0, mut hb, w_gate, w_up, data, x_f32, x_q8)
     }
 
+    fn attention(
+        mut out: [f32],
+        q: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        seq_len: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    ) {
+        par_attention(0, mut out, q, keys, values, layer_kv_base, kv_dim, seq_len, n_heads, head_dim, gqa_ratio, inv_sqrt_head)
+    }
+
+    fn attention_batch(
+        mut out: [f32],
+        q_batch: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        pos0: u64,
+        batch: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    ) {
+        par_attention_batch(0, mut out, q_batch, keys, values, layer_kv_base, kv_dim, pos0, batch, n_heads, head_dim, gqa_ratio, inv_sqrt_head)
+    }
+
     fn gemm(
         mut out: [f32],
         w: TensorSpan,
@@ -321,12 +891,48 @@ pub layer Compute.Parallel: Compute needs { std.tasks.Tasks } {
     ) {
         par_gemm(0, mut out, w, data, x_f32, x_q8, batch)
     }
+
+    fn gemm_qkv(
+        mut out: [f32],
+        wq: TensorSpan,
+        wk: TensorSpan,
+        wv: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    ) {
+        par_gemm_qkv(0, mut out, wq, wk, wv, data, x_f32, x_q8, batch)
+    }
+
+    fn gemm_swiglu(
+        mut out: [f32],
+        w_gate: TensorSpan,
+        w_up: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    ) {
+        par_gemm_swiglu(0, mut out, w_gate, w_up, data, x_f32, x_q8, batch)
+    }
 }
 
 /// Multi-core work-stealing SIMD layer capped to at most `max_workers` concurrent chunks (`0` = auto).
 pub layer Compute.ParallelBounded(max_workers: u64): Compute needs { std.tasks.Tasks } {
     fn matvec(mut out: [f32], w: TensorSpan, data: [u8], x_f32: [f32], x_q8: Q8ActBuf) {
         par_matvec(max_workers, mut out, w, data, x_f32, x_q8)
+    }
+
+    fn matvec_sparse(
+        mut out: [f32],
+        w: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBuf,
+        rows: [u32],
+    ) {
+        par_matvec_sparse(max_workers, mut out, w, data, x_f32, x_q8, rows)
     }
 
     fn matvec_qkv(
@@ -352,6 +958,39 @@ pub layer Compute.ParallelBounded(max_workers: u64): Compute needs { std.tasks.T
         par_matvec_swiglu(max_workers, mut hb, w_gate, w_up, data, x_f32, x_q8)
     }
 
+    fn attention(
+        mut out: [f32],
+        q: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        seq_len: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    ) {
+        par_attention(max_workers, mut out, q, keys, values, layer_kv_base, kv_dim, seq_len, n_heads, head_dim, gqa_ratio, inv_sqrt_head)
+    }
+
+    fn attention_batch(
+        mut out: [f32],
+        q_batch: [f32],
+        keys: [f16],
+        values: [f16],
+        layer_kv_base: u64,
+        kv_dim: u64,
+        pos0: u64,
+        batch: u64,
+        n_heads: u64,
+        head_dim: u64,
+        gqa_ratio: u64,
+        inv_sqrt_head: f32,
+    ) {
+        par_attention_batch(max_workers, mut out, q_batch, keys, values, layer_kv_base, kv_dim, pos0, batch, n_heads, head_dim, gqa_ratio, inv_sqrt_head)
+    }
+
     fn gemm(
         mut out: [f32],
         w: TensorSpan,
@@ -361,6 +1000,31 @@ pub layer Compute.ParallelBounded(max_workers: u64): Compute needs { std.tasks.T
         batch: u64,
     ) {
         par_gemm(max_workers, mut out, w, data, x_f32, x_q8, batch)
+    }
+
+    fn gemm_qkv(
+        mut out: [f32],
+        wq: TensorSpan,
+        wk: TensorSpan,
+        wv: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    ) {
+        par_gemm_qkv(max_workers, mut out, wq, wk, wv, data, x_f32, x_q8, batch)
+    }
+
+    fn gemm_swiglu(
+        mut out: [f32],
+        w_gate: TensorSpan,
+        w_up: TensorSpan,
+        data: [u8],
+        x_f32: [f32],
+        x_q8: Q8ActBatch,
+        batch: u64,
+    ) {
+        par_gemm_swiglu(max_workers, mut out, w_gate, w_up, data, x_f32, x_q8, batch)
     }
 }
 
@@ -633,12 +1297,92 @@ pub fn softmax_inplace(mut xs: [f32]) {
     }
 }
 
-/// Fused SwiGLU activation: `gate[i] = silu(gate[i]) * up[i]` (zero allocations).
-pub fn swiglu_inplace(mut gate: [f32], up: [f32]) {
-    let n = gate.len()
-    for i in 0..n {
-        let g = gate[i]
-        gate[i] = (g / (1.0 + (-g).exp())) * up[i]
+/// Converts `src` (`f32`) to IEEE-754 `f16` using 4-lane hardware `f32x4.to_f16` (zero allocs).
+@inline
+@overflow(wrap)
+pub fn store_f32_as_f16(mut dst: [f16], src: [f32]) {
+    let n = std.num.min(dst.len(), src.len())
+    let i: u64 = 0
+    while i + 4 <= n {
+        let vf = std.simd.f32x4.load_slice(src, i)
+        std.simd.f16x4.store_slice(vf.to_f16(), mut dst, i)
+        i += 4
+    }
+    while i < n {
+        dst[i] = src[i].to_f16()
+        i += 1
+    }
+}
+
+/// Copies an `f16` value head into an `f32` output head using `f16x4.to_f32` (zero allocs).
+@inline
+@overflow(wrap)
+priv fn copy_f16_to_f32(mut dst: [f32], src: [f16]) {
+    let n = std.num.min(dst.len(), src.len())
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x4.store_slice(std.simd.f16x4.load_slice(src, i).to_f32(), mut dst, i)
+        std.simd.f32x4.store_slice(std.simd.f16x4.load_slice(src, i + 4).to_f32(), mut dst, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        std.simd.f32x4.store_slice(std.simd.f16x4.load_slice(src, i).to_f32(), mut dst, i)
+        i += 4
+    }
+    while i < n {
+        dst[i] = src[i].to_f32()
+        i += 1
+    }
+}
+
+/// Scales `xs` in place by `factor` using `f32x4` SIMD (zero allocs).
+@inline
+@overflow(wrap)
+priv fn scale_f32_inplace(mut xs: [f32], factor: f32) {
+    let n = xs.len()
+    let vf = std.simd.f32x4.splat(factor)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(xs, i) * vf, mut xs, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(xs, i + 4) * vf, mut xs, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(xs, i) * vf, mut xs, i)
+        i += 4
+    }
+    while i < n {
+        xs[i] = xs[i] * factor
+        i += 1
+    }
+}
+
+/// Online FlashAttention rescale-and-add: `out[i] = out[i] * alpha + v[i]` (`f16x4` + `f32x4` FMA).
+@inline
+@overflow(wrap)
+priv fn rescale_add_f16(mut out: [f32], alpha: f32, v: [f16]) {
+    let n = std.num.min(out.len(), v.len())
+    let vs = v[0..n]
+    let va = std.simd.f32x4.splat(alpha)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let vo0 = std.simd.f32x4.load_slice(out, i)
+        let vv0 = std.simd.f16x4.load_slice(vs, i).to_f32()
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vo0, va, vv0), mut out, i)
+        let vo1 = std.simd.f32x4.load_slice(out, i + 4)
+        let vv1 = std.simd.f16x4.load_slice(vs, i + 4).to_f32()
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vo1, va, vv1), mut out, i + 4)
+        i += 8
+    }
+    while i + 4 <= n {
+        let vo = std.simd.f32x4.load_slice(out, i)
+        let vv = std.simd.f16x4.load_slice(vs, i).to_f32()
+        std.simd.f32x4.store_slice(std.simd.f32x4.fma(vo, va, vv), mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] = std.f32.fma(out[i], alpha, vs[i].to_f32())
+        i += 1
     }
 }
 

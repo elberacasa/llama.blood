@@ -236,7 +236,7 @@ const requiredExports = [
   'memory', 'blood_alloc', 'blood_free', 'll_abi_version', 'll_load', 'll_free',
   'll_buf_new', 'll_buf_append', 'll_load_buf', 'll_buf_free',
   'll_model_info', 'll_set_sampler', 'll_set_constraint', 'll_reset',
-  'll_prefill_text', 'll_prefill_chat', 'll_step', 'll_pos', 'll_root',
+  'll_prefill_text', 'll_prefill_chat', 'll_step', 'll_pos', 'll_sparse_stats', 'll_root',
 ];
 for (const req of requiredExports) {
   assert(exportNames.includes(req), `Missing required export: ${req}`);
@@ -249,6 +249,7 @@ const w = createHelper(ex);
 // 1. ABI version & invalid handle checks
 assert.equal(ex.ll_abi_version(), 1);
 assert.equal(ex.ll_pos(0n), -4);
+assert.equal(BigInt.asUintN(64, ex.ll_sparse_stats(0n)), 0n);
 assert.equal(ex.ll_reset(0n, 1n), -4);
 assert.equal(ex.ll_buf_append(0n, 0, 0), -4);
 assert.equal(BigInt.asUintN(64, ex.ll_load_buf(0n, 64, 42n)), 0n);
@@ -313,6 +314,9 @@ assert.equal(typeof parsed1.ok, 'boolean');
 assert(Number.isInteger(parsed1.age), `Expected integer age, got ${parsed1.age}`);
 assert.deepEqual(Object.keys(parsed1).sort(), ['age', 'ok']);
 assert(ex.ll_pos(handle) >= run1.nPrompt);
+const sparsePacked = BigInt.asUintN(64, ex.ll_sparse_stats(handle));
+const sparseSkipPct = Number(sparsePacked >> 32n) / 10;
+assert(sparseSkipPct > 0, `Expected sparse lm_head skip% > 0 under JSON Schema, got ${sparseSkipPct}`);
 
 // 6. Deterministic replay after ll_reset
 assert.equal(ex.ll_reset(handle, 7n), 0);

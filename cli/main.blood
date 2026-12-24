@@ -51,6 +51,8 @@ pub struct RunOptions {
     pub sampler: llama.core.SamplerConfig = llama.core.SamplerConfig {},
     pub ctx: u64 = DEFAULT_CTX,
     pub constraint: Option<ConstraintArg> = .None,
+    pub draft: Option<str> = .None,
+    pub draft_tokens: u64 = llama.core.DEFAULT_DRAFT_TOKENS,
     pub serial: bool = false,
     pub threads: u64 = 0,
     pub stats: bool = false,
@@ -73,6 +75,8 @@ pub struct ChatOptions {
 @derive(Eq, Show)
 pub struct BenchOptions {
     pub model: str,
+    pub draft: Option<str> = .None,
+    pub draft_tokens: u64 = llama.core.DEFAULT_DRAFT_TOKENS,
     pub prompt_len: u64 = DEFAULT_BENCH_PROMPT_LEN,
     pub gen_len: u64 = DEFAULT_BENCH_GEN_LEN,
     pub ctx: u64 = DEFAULT_CTX,
@@ -319,6 +323,16 @@ priv fn parse_run(args: [str]) -> Command fails { Error } {
             }
             let spec = next_flag_value(args, mut i, flag, move inline_val)?
             opts.constraint = .Some(ConstraintArg { kind: .Regex, spec: move spec })
+        } else if flag == "--draft" {
+            let path = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.draft = .Some(move path)
+        } else if flag == "--draft-tokens" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            let k = parse_u64_flag(flag, raw)?
+            if k == 0 || k >= llama.core.PREFILL_BATCH_CAP {
+                fail Error { message: "--draft-tokens must be in 1..=7" }
+            }
+            opts.draft_tokens = k
         } else if flag == "--serial" {
             reject_bool_value(flag, inline_val)?
             opts.serial = true
@@ -349,6 +363,9 @@ priv fn parse_run(args: [str]) -> Command fails { Error } {
     }
     if opts.ctx == 0 {
         fail Error { message: "--ctx must be > 0" }
+    }
+    if opts.draft is .Some(_) && opts.constraint is .Some(_) {
+        fail Error { message: "--draft cannot currently be combined with --json-schema or --regex" }
     }
     validate_sampler(opts.sampler)?
     opts.model = move path
@@ -423,6 +440,16 @@ priv fn parse_bench(args: [str]) -> Command fails { Error } {
         } else if flag == "--ctx" {
             let raw = next_flag_value(args, mut i, flag, move inline_val)?
             opts.ctx = parse_u64_flag(flag, raw)?
+        } else if flag == "--draft" {
+            let path = next_flag_value(args, mut i, flag, move inline_val)?
+            opts.draft = .Some(move path)
+        } else if flag == "--draft-tokens" {
+            let raw = next_flag_value(args, mut i, flag, move inline_val)?
+            let k = parse_u64_flag(flag, raw)?
+            if k == 0 || k >= llama.core.PREFILL_BATCH_CAP {
+                fail Error { message: "--draft-tokens must be in 1..=7" }
+            }
+            opts.draft_tokens = k
         } else if flag == "--serial" {
             reject_bool_value(flag, inline_val)?
             opts.serial = true
@@ -542,11 +569,11 @@ pub fn help_text(topic: Option<str>) -> str {
         .Some(t) if t == "inspect" =>
             "Usage: llama.blood inspect <model.gguf>\n\nInspects a GGUF model via zero-copy mmap and prints its architecture, tokenizer, chat format, and quantization breakdown.\n",
         .Some(t) if t == "run" =>
-            "Usage: llama.blood run <model.gguf> (-p <prompt> | --stdin) [options]\n\nOptions:\n  -p, --prompt <text>       Prompt text (mutually exclusive with --stdin)\n      --stdin               Read prompt text from stdin\n      --system <text>       Optional system prompt (enables chat template)\n      --chat                Wrap prompt with auto-detected chat template\n  -n, --max-tokens <u64>    Max tokens to generate (default: 256)\n      --temp <f32>          Sampling temperature, 0 = greedy (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --json-schema <json>  Constrain output to a JSON Schema\n      --regex <pattern>     Constrain output to a regular expression\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial (default: multi-core)\n      --stats               Print timing and decode heap-allocation telemetry to stderr\n",
+            "Usage: llama.blood run <model.gguf> (-p <prompt> | --stdin) [options]\n\nOptions:\n  -p, --prompt <text>       Prompt text (mutually exclusive with --stdin)\n      --stdin               Read prompt text from stdin\n      --system <text>       Optional system prompt (enables chat template)\n      --chat                Wrap prompt with auto-detected chat template\n  -n, --max-tokens <u64>    Max tokens to generate (default: 256)\n      --temp <f32>          Sampling temperature, 0 = greedy (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --json-schema <json>  Constrain output to a JSON Schema\n      --regex <pattern>     Constrain output to a regular expression\n      --draft <model.gguf>  Lossless speculative decoding draft model (same vocab)\n      --draft-tokens <u64>  Draft tokens proposed per target batch, 1..=7 (default: 3)\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial (default: multi-core)\n      --stats               Print timing and decode heap-allocation telemetry to stderr\n",
         .Some(t) if t == "chat" =>
             "Usage: llama.blood chat <model.gguf> [options]\n\nInteractive multi-turn streaming chat preserving the KV cache across turns.\nCommands: /reset clears the session, /exit or EOF quits.\n\nOptions:\n      --system <text>       Optional system prompt\n  -n, --max-tokens <u64>    Max tokens per turn (default: 256)\n      --temp <f32>          Sampling temperature (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial\n      --stats               Print per-turn telemetry to stderr\n",
         .Some(t) if t == "bench" =>
-            "Usage: llama.blood bench <model.gguf> [options]\n\nBenchmarks prefill tok/s, decode tok/s, and decode heap allocations.\n\nOptions:\n      --prompt-len <u64>    Tokens to prefill (default: 64)\n      --gen-len <u64>       Tokens to decode (default: 64)\n      --ctx <u64>           Maximum context length (default: 2048)\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial\n",
+            "Usage: llama.blood bench <model.gguf> [options]\n\nBenchmarks prefill tok/s, decode tok/s, and decode heap allocations.\n\nOptions:\n      --draft <model.gguf>  Lossless speculative decoding draft model (same vocab)\n      --draft-tokens <u64>  Draft tokens proposed per target batch, 1..=7 (default: 3)\n      --prompt-len <u64>    Tokens to prefill (default: 64)\n      --gen-len <u64>       Tokens to decode (default: 64)\n      --ctx <u64>           Maximum context length (default: 2048)\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial\n",
         .Some(t) if t == "serve" =>
             "Usage: llama.blood serve <model.gguf> [options]\n\nStarts an OpenAI-compatible HTTP/1.1 + SSE inference server.\nEndpoints: GET /health, GET /v1/models, POST /v1/chat/completions\n\nOptions:\n      --host <ip>           Bind address (default: 127.0.0.1)\n      --port <u16>          Bind port (default: 8080)\n      --ctx <u64>           Maximum context length (default: 2048)\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial\n",
         _ =>
@@ -817,8 +844,112 @@ priv fn execute_run(
     }
     if opts.stats {
         let mode = compute_mode_label(opts.serial, opts.threads)
+        let sparse_part = if sess.lm_head_rows_skipped > 0 {
+            let total_rows = sess.lm_head_rows_computed + sess.lm_head_rows_skipped
+            let skip_x10 = (sess.lm_head_rows_skipped * 1000) / total_rows
+            " | sparse_lm_head=${skip_x10 / 10}.${skip_x10 % 10}% skipped (${sess.lm_head_rows_skipped}/$total_rows rows)"
+        } else {
+            ""
+        }
         std.sys.Stdio.eprintln(
-            "[stats] load=${fmt_ms(load_ns)} ms | prefill=$prompt_toks tok (${fmt_tok_s(prompt_toks, prefill_ns)} tok/s) | decode=$gen_toks tok (${fmt_tok_s(gen_toks, dec_ns)} tok/s) | decode_allocs=$dec_allocs ($mode)"
+            "[stats] load=${fmt_ms(load_ns)} ms | prefill=$prompt_toks tok (${fmt_tok_s(prompt_toks, prefill_ns)} tok/s) | decode=$gen_toks tok (${fmt_tok_s(gen_toks, dec_ns)} tok/s) | decode_allocs=$dec_allocs$sparse_part ($mode)"
+        )
+    }
+}
+
+priv fn run_generate_speculative(
+    opts: RunOptions,
+    draft_path: str,
+    prompt_text: str,
+) needs { llama.core.Compute, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let t_load0 = std.sys.Clock.now()
+    let mm_t = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.model))?
+    defer { let _ = try std.ReadMap.close(move mm_t) }
+    let mm_d = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(draft_path))?
+    defer { let _ = try std.ReadMap.close(move mm_d) }
+    let target_data = mm_t.view_of()
+    let draft_data = mm_d.view_of()
+
+    let target = llama.core.Session.from_gguf(target_data, opts.ctx, opts.sampler) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let draft = llama.core.Session.from_gguf(draft_data, opts.ctx, opts.sampler) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let spec = llama.core.SpeculativeSession.new(move target, move draft, opts.draft_tokens) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let load_ns = std.sys.Clock.now() - t_load0
+
+    let t_pre0 = std.sys.Clock.now()
+    let prompt_toks: u64 = if opts.chat || opts.system is .Some(_) {
+        let msgs: Vec<llama.core.ChatMessage> = []
+        if opts.system is .Some(sys) {
+            msgs.push(llama.core.ChatMessage { role: .System, content: sys.clone() })
+        }
+        msgs.push(llama.core.ChatMessage { role: .User, content: prompt_text.clone() })
+        spec.prefill_chat(target_data, draft_data, msgs) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+    } else {
+        spec.prefill_text(target_data, draft_data, prompt_text) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+    }
+    let prefill_ns = std.sys.Clock.now() - t_pre0
+
+    let decode_buf = std.bytes.Bytes.with_capacity(64)
+    let out_ids: [u32; 8] = [0u32; 8]
+    let generated: u64 = 0
+    let decode_allocs: u64 = 0
+    let ended_nl = false
+    let t_dec0 = std.sys.Clock.now()
+
+    while generated < opts.max_tokens {
+        let rem = opts.max_tokens - generated
+        let a0 = std.perf.heap_allocs()
+        let round = spec.step_round(target_data, draft_data, rem, mut out_ids) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+        decode_allocs += std.perf.heap_allocs() - a0
+
+        for i in 0..round.emitted {
+            generated += 1
+            decode_buf.clear()
+            spec.target.tokenizer.decode_token_bytes(out_ids[i], true, mut decode_buf)
+            let text = spec.target.decoder.push_bytes(decode_buf.view_of())
+            if !text.is_empty() {
+                std.sys.Stdio.write_out(text)?
+                ended_nl = text.byte(text.len() - 1) == '\n'
+            }
+        }
+        if round.stop is .Some(_) || round.emitted == 0 {
+            break
+        }
+    }
+    let trailing = spec.target.decoder.flush()
+    if !trailing.is_empty() {
+        std.sys.Stdio.write_out(trailing)?
+        ended_nl = trailing.byte(trailing.len() - 1) == '\n'
+    }
+    let dec_ns = std.sys.Clock.now() - t_dec0
+    if !ended_nl {
+        std.sys.Stdio.write_out("\n")?
+    }
+    if opts.stats {
+        let mode = compute_mode_label(opts.serial, opts.threads)
+        let acc_x10: u64 = if spec.proposed_tokens > 0 {
+            (spec.accepted_tokens * 1000) / spec.proposed_tokens
+        } else {
+            0
+        }
+        let tpp_x10: u64 = if spec.target_passes > 0 {
+            (generated * 10) / spec.target_passes
+        } else {
+            0
+        }
+        std.sys.Stdio.eprintln(
+            "[stats] load=${fmt_ms(load_ns)} ms | prefill=$prompt_toks tok (${fmt_tok_s(prompt_toks, prefill_ns)} tok/s) | decode=$generated tok (${fmt_tok_s(generated, dec_ns)} tok/s) | spec_accept=${acc_x10 / 10}.${acc_x10 % 10}% (${spec.accepted_tokens}/${spec.proposed_tokens}, ${tpp_x10 / 10}.${tpp_x10 % 10} tok/target_pass) | decode_allocs=$decode_allocs ($mode)"
         )
     }
 }
@@ -831,6 +962,12 @@ priv fn run_generate(opts: RunOptions)
         read_all_stdin()?
     } else {
         opts.prompt.clone() ?? ""
+    }
+
+    if opts.draft is .Some(draft_path) {
+        let dp = draft_path.clone()
+        run_generate_speculative(opts, dp, prompt_text)?
+        return
     }
 
     let t_load0 = std.sys.Clock.now()
@@ -1101,10 +1238,101 @@ priv fn execute_bench(
     std.sys.Stdio.write_out(out.view_of())?
 }
 
+priv fn run_bench_speculative(opts: BenchOptions, draft_path: str)
+    needs { llama.core.Compute, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { Error, std.sys.IoError }
+{
+    let t0 = std.sys.Clock.now()
+    let mm_t = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.model))?
+    defer { let _ = try std.ReadMap.close(move mm_t) }
+    let mm_d = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(draft_path))?
+    defer { let _ = try std.ReadMap.close(move mm_d) }
+    let target_data = mm_t.view_of()
+    let draft_data = mm_d.view_of()
+
+    let target = llama.core.Session.from_gguf(target_data, opts.ctx, llama.core.SamplerConfig.greedy()) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let draft = llama.core.Session.from_gguf(draft_data, opts.ctx, llama.core.SamplerConfig.greedy()) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let max_ctx = std.num.min(target.config.max_seq_len, draft.config.max_seq_len)
+    if opts.prompt_len + opts.gen_len > max_ctx {
+        fail Error {
+            message: "prompt_len (${opts.prompt_len}) + gen_len (${opts.gen_len}) exceeds ctx ($max_ctx)"
+        }
+    }
+    let prompt_ids = build_bench_tokens(target, opts.prompt_len)
+    let spec = llama.core.SpeculativeSession.new(move target, move draft, opts.draft_tokens) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let load_ns = std.sys.Clock.now() - t0
+
+    let t_pre0 = std.sys.Clock.now()
+    let pre_n = spec.prefill_tokens(target_data, draft_data, prompt_ids) catch {
+        e => fail Error { message: format_core_error(e) }
+    }
+    let pre_ns = std.sys.Clock.now() - t_pre0
+
+    let out_ids: [u32; 8] = [0u32; 8]
+    let t_dec0 = std.sys.Clock.now()
+    let allocs_before = std.perf.heap_allocs()
+    let gen_n: u64 = 0
+    while gen_n < opts.gen_len {
+        let round = spec.step_round(target_data, draft_data, opts.gen_len - gen_n, mut out_ids) catch {
+            e => fail Error { message: format_core_error(e) }
+        }
+        gen_n += round.emitted
+        if round.stop is .Some(_) || round.emitted == 0 {
+            break
+        }
+    }
+    let decode_allocs = std.perf.heap_allocs() - allocs_before
+    let dec_ns = std.sys.Clock.now() - t_dec0
+
+    let mode = compute_mode_label(opts.serial, opts.threads)
+    let alloc_note = if decode_allocs == 0 {
+        "0 (zero-alloc verified)"
+    } else {
+        "$decode_allocs"
+    }
+    let acc_x10: u64 = if spec.proposed_tokens > 0 {
+        (spec.accepted_tokens * 1000) / spec.proposed_tokens
+    } else {
+        0
+    }
+    let tpp_x10: u64 = if spec.target_passes > 0 {
+        (gen_n * 10) / spec.target_passes
+    } else {
+        0
+    }
+
+    let out = std.bytes.Bytes.with_capacity(640)
+    out.push_str("llama.blood bench (speculative) — ${spec.target.config.name} + ${spec.draft.config.name}\n")
+    out.push_str("------------------------------------------------------------\n")
+    out.push_str("arch          : ${arch_label(spec.target.config.arch)}\n")
+    out.push_str("compute       : $mode\n")
+    out.push_str("draft_k       : ${opts.draft_tokens}\n")
+    out.push_str("file_size     : ${fmt_mib(target_data.len())} MiB + ${fmt_mib(draft_data.len())} MiB\n")
+    out.push_str("ctx           : $max_ctx\n")
+    out.push_str("load_ms       : ${fmt_ms(load_ns)} ms\n")
+    out.push_str("prefill       : $pre_n tok in ${fmt_ms(pre_ns)} ms (${fmt_tok_s(pre_n, pre_ns)} tok/s)\n")
+    out.push_str("decode        : $gen_n tok in ${fmt_ms(dec_ns)} ms (${fmt_tok_s(gen_n, dec_ns)} tok/s)\n")
+    out.push_str("spec_accept   : ${acc_x10 / 10}.${acc_x10 % 10}% (${spec.accepted_tokens}/${spec.proposed_tokens}, ${tpp_x10 / 10}.${tpp_x10 % 10} tok/target_pass)\n")
+    out.push_str("decode_allocs : $alloc_note\n")
+    out.push_str("------------------------------------------------------------\n")
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 priv fn run_bench(opts: BenchOptions)
     needs { llama.core.Compute, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
     fails { Error, std.sys.IoError }
 {
+    if opts.draft is .Some(draft_path) {
+        let dp = draft_path.clone()
+        run_bench_speculative(opts, dp)?
+        return
+    }
     let t0 = std.sys.Clock.now()
     let mm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(opts.model))?
     defer { let _ = try std.ReadMap.close(move mm) }

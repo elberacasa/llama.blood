@@ -202,6 +202,28 @@ test "parse_cli supports -t and --threads across run, chat, bench, and serve" {
     assert compute_mode_label(false, 0) == "parallel"
 }
 
+test "parse_cli parses --draft and --draft-tokens for run and bench" {
+    let r_cmd = parse_cli(["run", "target.gguf", "--draft", "draft.gguf", "--draft-tokens", "7", "-p", "hi"])?
+    match r_cmd {
+        .Run(opts) => {
+            assert opts.draft == .Some("draft.gguf")
+            assert opts.draft_tokens == 7
+        }
+        _ => assert false,
+    }
+    let b_cmd = parse_cli(["bench", "target.gguf", "--draft=draft.gguf"])?
+    match b_cmd {
+        .Bench(opts) => {
+            assert opts.draft == .Some("draft.gguf")
+            assert opts.draft_tokens == llama.core.DEFAULT_DRAFT_TOKENS
+        }
+        _ => assert false,
+    }
+    assert (try parse_cli(["run", "t.gguf", "--draft", "d.gguf", "--draft-tokens", "0", "-p", "hi"])) is .Err(_)
+    assert (try parse_cli(["run", "t.gguf", "--draft", "d.gguf", "--draft-tokens", "8", "-p", "hi"])) is .Err(_)
+    assert (try parse_cli(["run", "t.gguf", "--draft", "d.gguf", "--regex", "hi", "-p", "hi"])) is .Err(_)
+}
+
 test "prefix_keep_len computes clamped common prefix leaving at least one delta token" {
     let empty: [u32] = []
     let base: [u32] = [1, 2, 3, 4]

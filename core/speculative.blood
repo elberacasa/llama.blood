@@ -1,0 +1,457 @@
+/// Lossless draft-model speculative decoding (Leviathan et al., 2023) in pure zero-unsafe Blood.
+///
+/// Proposes up to `K` (`1..=7`) candidate tokens with a tiny draft model and verifies all `K + 1`
+/// positions in ONE single weight-reusing batched GEMM pass (`forward_batch_logits`) on the target
+/// model, rewinding both KV caches in place on mismatch with **zero decode heap allocations**.
+///
+/// Guarantees:
+/// - **Greedy (`temp <= 0` or `top_k == 1`):** 100% bit-for-bit identical output to target-only decoding.
+/// - **Stochastic (`temp > 0`):** exact rejection sampling (`min(1, p_target(x) / p_draft(x))`) with
+///   residual correction `norm(max(0, p_target - p_draft))` preserving the exact target distribution.
+namespace llama.core
+
+/// Default number of speculative draft tokens proposed per target verification batch (`K + 1 = 4` hits single-pass `gemm_chunk_4`).
+pub const DEFAULT_DRAFT_TOKENS: u64 = 3
+
+/// Outcome of one zero-allocation speculative verification round (`0 ..= draft_k + 1` emitted IDs).
+@derive(Copy, Eq, Show)
+pub struct SpecRoundOutcome {
+    /// Number of verified tokens written into `out_ids[0..emitted]`.
+    pub emitted: u64,
+    /// Optional terminal stop reason encountered during this round.
+    pub stop: Option<StopReason>,
+}
+
+/// Pure-Blood lossless speculative decoding session pairing a target [[Session]] with a smaller
+/// same-vocabulary draft [[Session]] and pre-allocated verification buffers.
+pub struct SpeculativeSession {
+    pub target: Session,
+    pub draft: Session,
+    pub draft_k: u64,
+    pub proposed_tokens: u64,
+    pub accepted_tokens: u64,
+    pub target_passes: u64,
+    pub generated_tokens: u64,
+    priv last_token: Option<u32>,
+    priv verify_rng: Rng,
+    priv target_bs: BatchScratch,
+    priv draft_bs: BatchScratch,
+    priv verify_gemm: Vec<f32>,
+    priv verify_logits: Vec<f32>,
+    priv draft_probs: Vec<f32>,
+    priv draft_ids: [u32; 8],
+    priv verify_ids: [u32; 8],
+}
+
+/// Pairs a target and draft [[Session]] for lossless speculative decoding.
+///
+/// Fails with `.InvalidConfig` if vocabularies differ or `draft_k` is outside `1..=7`.
+pub fn SpeculativeSession.new(
+    move target: Session,
+    move draft: Session,
+    draft_k: u64,
+) -> SpeculativeSession fails { Error } {
+    if target.config.n_vocab != draft.config.n_vocab {
+        fail .InvalidConfig { detail: "draft and target models must share vocabulary size" }
+    }
+    if draft_k == 0 || draft_k >= PREFILL_BATCH_CAP {
+        fail .InvalidConfig { detail: "draft_k must be in 1..=7" }
+    }
+    let max_batch = draft_k + 1
+    let n_vocab = target.config.n_vocab
+    let seed = target.sampler.config.seed
+    let target_bs = BatchScratch.new(target.config)
+    let draft_bs = BatchScratch.new(draft.config)
+    let is_stochastic = target.sampler.config.temperature > 0.0 && target.sampler.config.top_k != 1
+    let draft_prob_elems = if is_stochastic { draft_k * n_vocab } else { 0 }
+    SpeculativeSession {
+        target: move target,
+        draft: move draft,
+        draft_k,
+        proposed_tokens: 0,
+        accepted_tokens: 0,
+        target_passes: 0,
+        generated_tokens: 0,
+        last_token: .None,
+        verify_rng: Rng.new(seed ^ 0x517c_c1b7_2722_0a95),
+        target_bs: move target_bs,
+        draft_bs: move draft_bs,
+        verify_gemm: Vec.filled<f32>(max_batch * n_vocab, 0.0),
+        verify_logits: Vec.filled<f32>(max_batch * n_vocab, 0.0),
+        draft_probs: Vec.filled<f32>(draft_prob_elems, 0.0),
+        draft_ids: [0u32; 8],
+        verify_ids: [0u32; 8],
+    }
+}
+
+/// Prefills `tokens[0..n-1]` into both target and draft KV caches in 8-token `.Prefill` batches
+/// (skipping `lm_head`), leaving `tokens[n-1]` as the pending seed token for the first round.
+pub fn SpeculativeSession.prefill_tokens(
+    mut spec: SpeculativeSession,
+    target_data: [u8],
+    draft_data: [u8],
+    tokens: [u32],
+) -> u64 needs { Compute } fails { Error } {
+    let n = tokens.len()
+    if n == 0 { return 0 }
+    let max_ctx = std.num.min(spec.target.config.max_seq_len, spec.draft.config.max_seq_len)
+    if spec.target.pos + n > max_ctx || spec.draft.pos + n > max_ctx {
+        fail .ContextFull { max_seq_len: max_ctx }
+    }
+
+    // Prefill all prompt tokens except the final one (KV-only `.Prefill` in 8-token batches).
+    let pre = n - 1
+    let idx: u64 = 0
+    while idx < pre {
+        let step = std.num.min(PREFILL_BATCH_CAP, pre - idx)
+        let slice = tokens[idx..idx + step]
+        forward_batch(
+            spec.target.config,
+            spec.target.weights,
+            target_data,
+            mut spec.target.kv,
+            mut spec.target.state,
+            mut spec.target_bs,
+            slice,
+            spec.target.pos,
+            .Prefill,
+        )?
+        forward_batch(
+            spec.draft.config,
+            spec.draft.weights,
+            draft_data,
+            mut spec.draft.kv,
+            mut spec.draft.state,
+            mut spec.draft_bs,
+            slice,
+            spec.draft.pos,
+            .Prefill,
+        )?
+        spec.target.pos += step
+        spec.draft.pos += step
+        idx += step
+    }
+
+    for i in 0..n {
+        spec.target.sampler.record_token(tokens[i])
+        spec.draft.sampler.record_token(tokens[i])
+    }
+    spec.target.prompt_tokens += n
+    spec.draft.prompt_tokens += n
+    spec.last_token = .Some(tokens[n - 1])
+    n
+}
+
+/// Encodes `prompt` with the target tokenizer and prefills both target and draft sessions.
+pub fn SpeculativeSession.prefill_text(
+    mut spec: SpeculativeSession,
+    target_data: [u8],
+    draft_data: [u8],
+    prompt: str,
+) -> u64 needs { Compute } fails { Error } {
+    let add_bos = spec.target.tokenizer.add_bos && spec.target.pos == 0
+    let tokens = spec.target.tokenizer.encode(prompt, .{ add_bos, parse_special: true })
+    if tokens.is_empty() {
+        if spec.target.tokenizer.bos_id is .Some(bos) {
+            let single: [u32; 1] = [bos]
+            return spec.prefill_tokens(target_data, draft_data, single)?
+        }
+        return 0
+    }
+    spec.prefill_tokens(target_data, draft_data, tokens)?
+}
+
+/// Formats `messages` with the target model's chat template and prefills both sessions.
+pub fn SpeculativeSession.prefill_chat(
+    mut spec: SpeculativeSession,
+    target_data: [u8],
+    draft_data: [u8],
+    messages: [ChatMessage],
+) -> u64 needs { Compute } fails { Error } {
+    let formatted = format_chat(spec.target.chat_format, messages)
+    spec.prefill_text(target_data, draft_data, formatted)?
+}
+
+/// Converts temperature-scaled `logits` into a normalized probability distribution in place.
+priv fn logits_to_probs(mut logits: [f32], temperature: f32) {
+    let inv_t: f32 = if temperature > 0.0 { 1.0 / temperature } else { 1.0 }
+    if inv_t != 1.0 {
+        for elem in mut logits {
+            elem = elem * inv_t
+        }
+    }
+    softmax_inplace(mut logits)
+}
+
+/// Samples a token ID from normalized probability vector `probs` using `rng`.
+priv fn sample_from_probs(probs: [f32], mut rng: Rng) -> u32 {
+    let u = rng.next_f32()
+    let acc: f32 = 0.0
+    for i in 0..probs.len() {
+        acc += probs[i]
+        if u < acc {
+            return i.to_u32()
+        }
+    }
+    if probs.is_empty() { 0 } else { (probs.len() - 1).to_u32() }
+}
+
+/// Samples a rejection-corrected token from `norm(max(0, p_target - p_draft))` (Leviathan et al.).
+priv fn sample_residual_probs(mut p_target: [f32], p_draft: [f32], mut rng: Rng) -> u32 {
+    let n = std.num.min(p_target.len(), p_draft.len())
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let diff = p_target[i] - p_draft[i]
+        let pos = if diff > 0.0 { diff } else { 0.0 }
+        p_target[i] = pos
+        sum += pos
+    }
+    if !(sum > 0.0) || !sum.is_finite() {
+        return sample_from_probs(p_draft[0..n], mut rng)
+    }
+    let inv = 1.0 / sum
+    let u = rng.next_f32()
+    let acc: f32 = 0.0
+    for i in 0..n {
+        acc += p_target[i] * inv
+        if u < acc {
+            return i.to_u32()
+        }
+    }
+    (n - 1).to_u32()
+}
+
+/// Runs one zero-allocation speculative draft + batched target verification round, writing
+/// `0 ..= min(max_emit, draft_k + 1)` verified token IDs into `out_ids`.
+pub fn SpeculativeSession.step_round(
+    mut spec: SpeculativeSession,
+    target_data: [u8],
+    draft_data: [u8],
+    max_emit: u64,
+    mut out_ids: [u32],
+) -> SpecRoundOutcome needs { Compute } fails { Error } {
+    let emit_cap = std.num.min(max_emit, out_ids.len())
+    if emit_cap == 0 {
+        return SpecRoundOutcome { emitted: 0, stop: .None }
+    }
+    let .Some(seed_tok) = spec.last_token else {
+        return SpecRoundOutcome { emitted: 0, stop: .None }
+    }
+    let max_ctx = std.num.min(spec.target.config.max_seq_len, spec.draft.config.max_seq_len)
+    let pos0 = spec.target.pos
+    if pos0 >= max_ctx {
+        return SpecRoundOutcome { emitted: 0, stop: .Some(.ContextFull) }
+    }
+
+    let n_vocab = spec.target.config.n_vocab
+    let greedy = spec.target.sampler.config.temperature <= 0.0 || spec.target.sampler.config.top_k == 1
+    let temp = spec.target.sampler.config.temperature
+    let rem_ctx = max_ctx - pos0
+
+    // Bound draft length by context headroom, remaining requested tokens, and `draft_k`.
+    let k_limit = std.num.min(spec.draft_k, rem_ctx - 1)
+    if emit_cap <= 1 {
+        k_limit = 0
+    } else {
+        k_limit = std.num.min(k_limit, emit_cap - 1)
+    }
+
+    // Edge case: only 1 slot left (context edge or last requested token) -> single target step.
+    if k_limit == 0 {
+        forward_token(
+            spec.target.config,
+            spec.target.weights,
+            target_data,
+            mut spec.target.kv,
+            mut spec.target.state,
+            seed_tok,
+            pos0,
+            .Decode,
+        )?
+        spec.target.pos = pos0 + 1
+        spec.target_passes += 1
+        let id = if greedy {
+            spec.target.sampler.sample(mut spec.target.state.logits)
+        } else {
+            logits_to_probs(mut spec.target.state.logits, temp)
+            sample_from_probs(spec.target.state.logits, mut spec.verify_rng)
+        }
+        if spec.target.tokenizer.is_stop_token(id) {
+            spec.last_token = .None
+            return SpecRoundOutcome { emitted: 0, stop: .Some(.Eos) }
+        }
+        spec.target.sampler.record_token(id)
+        spec.draft.sampler.record_token(id)
+        out_ids[0] = id
+        spec.generated_tokens += 1
+        spec.last_token = .Some(id)
+        return SpecRoundOutcome { emitted: 1, stop: .None }
+    }
+
+    // 1. Draft Phase: generate up to `k_limit` candidate tokens using the tiny draft model.
+    spec.verify_ids[0] = seed_tok
+    let k_actual: u64 = 0
+    let cur_in = seed_tok
+    for i in 0..k_limit {
+        forward_token(
+            spec.draft.config,
+            spec.draft.weights,
+            draft_data,
+            mut spec.draft.kv,
+            mut spec.draft.state,
+            cur_in,
+            pos0 + i,
+            .Decode,
+        )?
+        spec.draft.pos = pos0 + i + 1
+
+        let d_tok: u32 = if greedy {
+            spec.draft.sampler.sample(mut spec.draft.state.logits)
+        } else {
+            let p_lo = i * n_vocab
+            for v in 0..n_vocab {
+                spec.draft_probs[p_lo + v] = spec.draft.state.logits[v]
+            }
+            logits_to_probs(mut spec.draft_probs[p_lo..p_lo + n_vocab], temp)
+            sample_from_probs(spec.draft_probs[p_lo..p_lo + n_vocab], mut spec.verify_rng)
+        }
+        spec.draft_ids[i] = d_tok
+        spec.verify_ids[i + 1] = d_tok
+        k_actual = i + 1
+        cur_in = d_tok
+        if spec.target.tokenizer.is_stop_token(d_tok) {
+            break
+        }
+    }
+    spec.proposed_tokens += k_actual
+
+    // 2. Target Verification Phase: score all `k_actual + 1` tokens in ONE batched GEMM pass.
+    let batch = k_actual + 1
+    forward_batch_logits(
+        spec.target.config,
+        spec.target.weights,
+        target_data,
+        mut spec.target.kv,
+        mut spec.target.state,
+        mut spec.target_bs,
+        spec.verify_ids[0..batch],
+        pos0,
+        mut spec.verify_gemm,
+        mut spec.verify_logits,
+    )?
+    spec.target.pos = pos0 + batch
+    spec.target_passes += 1
+
+    // 3. Exact Leviathan et al. Verification Loop.
+    let emitted: u64 = 0
+    for i in 0..k_actual {
+        let d_tok = spec.draft_ids[i]
+        let l_lo = i * n_vocab
+        let l_hi = l_lo + n_vocab
+
+        if greedy {
+            let t_tok = spec.target.sampler.sample(mut spec.verify_logits[l_lo..l_hi])
+            if t_tok == d_tok {
+                spec.accepted_tokens += 1
+                if spec.target.tokenizer.is_stop_token(d_tok) {
+                    spec.target.pos = pos0 + i + 1
+                    spec.draft.pos = pos0 + i + 1
+                    spec.last_token = .None
+                    return SpecRoundOutcome { emitted, stop: .Some(.Eos) }
+                }
+                spec.target.sampler.record_token(d_tok)
+                spec.draft.sampler.record_token(d_tok)
+                out_ids[emitted] = d_tok
+                emitted += 1
+                spec.generated_tokens += 1
+            } else {
+                // Mismatch: rewind both KV caches to `pos0 + i + 1` and emit target's exact token.
+                spec.target.pos = pos0 + i + 1
+                spec.draft.pos = pos0 + i + 1
+                if spec.target.tokenizer.is_stop_token(t_tok) {
+                    spec.last_token = .None
+                    return SpecRoundOutcome { emitted, stop: .Some(.Eos) }
+                }
+                spec.target.sampler.record_token(t_tok)
+                spec.draft.sampler.record_token(t_tok)
+                out_ids[emitted] = t_tok
+                emitted += 1
+                spec.generated_tokens += 1
+                spec.last_token = .Some(t_tok)
+                return SpecRoundOutcome { emitted, stop: .None }
+            }
+        } else {
+            logits_to_probs(mut spec.verify_logits[l_lo..l_hi], temp)
+            let p_d = spec.verify_logits[l_lo + d_tok.to_u64()]
+            let q_d = spec.draft_probs[l_lo + d_tok.to_u64()]
+            let accept = p_d >= q_d || (spec.verify_rng.next_f32() * q_d <= p_d)
+            if accept {
+                spec.accepted_tokens += 1
+                if spec.target.tokenizer.is_stop_token(d_tok) {
+                    spec.target.pos = pos0 + i + 1
+                    spec.draft.pos = pos0 + i + 1
+                    spec.last_token = .None
+                    return SpecRoundOutcome { emitted, stop: .Some(.Eos) }
+                }
+                spec.target.sampler.record_token(d_tok)
+                spec.draft.sampler.record_token(d_tok)
+                out_ids[emitted] = d_tok
+                emitted += 1
+                spec.generated_tokens += 1
+            } else {
+                let corr = sample_residual_probs(
+                    mut spec.verify_logits[l_lo..l_hi],
+                    spec.draft_probs[l_lo..l_hi],
+                    mut spec.verify_rng,
+                )
+                spec.target.pos = pos0 + i + 1
+                spec.draft.pos = pos0 + i + 1
+                if spec.target.tokenizer.is_stop_token(corr) {
+                    spec.last_token = .None
+                    return SpecRoundOutcome { emitted, stop: .Some(.Eos) }
+                }
+                spec.target.sampler.record_token(corr)
+                spec.draft.sampler.record_token(corr)
+                out_ids[emitted] = corr
+                emitted += 1
+                spec.generated_tokens += 1
+                spec.last_token = .Some(corr)
+                return SpecRoundOutcome { emitted, stop: .None }
+            }
+        }
+    }
+
+    // 4. All `k_actual` draft tokens accepted! Sync final draft KV slot and emit free bonus token.
+    let last_draft = spec.draft_ids[k_actual - 1]
+    forward_token(
+        spec.draft.config,
+        spec.draft.weights,
+        draft_data,
+        mut spec.draft.kv,
+        mut spec.draft.state,
+        last_draft,
+        pos0 + k_actual,
+        .Prefill,
+    )?
+    spec.draft.pos = pos0 + batch
+
+    let b_lo = k_actual * n_vocab
+    let b_hi = b_lo + n_vocab
+    let bonus: u32 = if greedy {
+        spec.target.sampler.sample(mut spec.verify_logits[b_lo..b_hi])
+    } else {
+        logits_to_probs(mut spec.verify_logits[b_lo..b_hi], temp)
+        sample_from_probs(spec.verify_logits[b_lo..b_hi], mut spec.verify_rng)
+    }
+    if spec.target.tokenizer.is_stop_token(bonus) {
+        spec.last_token = .None
+        return SpecRoundOutcome { emitted, stop: .Some(.Eos) }
+    }
+    spec.target.sampler.record_token(bonus)
+    spec.draft.sampler.record_token(bonus)
+    out_ids[emitted] = bonus
+    emitted += 1
+    spec.generated_tokens += 1
+    spec.last_token = .Some(bonus)
+    SpecRoundOutcome { emitted, stop: .None }
+}

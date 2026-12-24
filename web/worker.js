@@ -2,7 +2,7 @@
 // Zero host imports, zero unsafe, zero framework dependencies.
 
 const CACHE_NAME = 'llama-blood-models-v1';
-const FALLBACK_GZIP_BYTES = 141192;
+const FALLBACK_GZIP_BYTES = 146846;
 const OUT_BUF_CAP = 8192;
 const STREAM_SCRATCH_BYTES = 2 * 1024 * 1024;
 const FILE_SLICE_BYTES = 4 * 1024 * 1024;
@@ -504,6 +504,17 @@ function formatContinuationDelta(chatFormat, userText) {
   }
 }
 
+function readSparseStats() {
+  if (handle === 0n || !ex || typeof ex.ll_sparse_stats !== 'function') {
+    return { skipPct: 0, allowedTokens: 0 };
+  }
+  const packed = BigInt.asUintN(64, ex.ll_sparse_stats(handle));
+  return {
+    skipPct: Number(packed >> 32n) / 10,
+    allowedTokens: Number(packed & 0xffffffffn),
+  };
+}
+
 // ── Streaming Decode Loop (MessageChannel-paced) ─────────────────────────────────────────────
 stepChannel.port1.onmessage = () => {
   if (!generating || !genState || handle === 0n) return;
@@ -537,6 +548,7 @@ stepChannel.port1.onmessage = () => {
   const elapsedSec = Math.max(0.0001, (performance.now() - genState.decodeStart) / 1000);
   const decodeTokPerSec = genState.generatedTokens / elapsedSec;
   const pos = ex.ll_pos(handle);
+  const sparse = readSparseStats();
 
   self.postMessage({
     type: 'token',
@@ -544,6 +556,8 @@ stepChannel.port1.onmessage = () => {
     text: chunk,
     generatedTokens: genState.generatedTokens,
     decodeTokPerSec,
+    sparseSkipPct: sparse.skipPct,
+    allowedTokens: sparse.allowedTokens,
     pos,
     ctx: modelInfo ? modelInfo.ctx : 0,
   });
@@ -563,6 +577,7 @@ function finishGeneration(reason, errorCode = 0) {
   const decodeTokPerSec =
     st.generatedTokens > 0 ? st.generatedTokens / Math.max(0.0001, decodeMs / 1000) : 0;
   const pos = handle !== 0n ? ex.ll_pos(handle) : 0;
+  const sparse = readSparseStats();
 
   self.postMessage({
     type: 'done',
@@ -572,6 +587,8 @@ function finishGeneration(reason, errorCode = 0) {
     generatedTokens: st.generatedTokens,
     decodeMs,
     decodeTokPerSec,
+    sparseSkipPct: sparse.skipPct,
+    allowedTokens: sparse.allowedTokens,
     pos,
     ctx: modelInfo ? modelInfo.ctx : 0,
   });
