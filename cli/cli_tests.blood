@@ -38,6 +38,7 @@ test "parse_cli parses run defaults and all flag overrides" {
             assert opts.sampler.top_k == 40
             assert opts.sampler.seed == 42
             assert !opts.serial
+            assert opts.threads == 0
             assert !opts.stats
             assert opts.constraint is .None
         }
@@ -152,6 +153,77 @@ test "parse_cli parses chat, bench, and serve subcommands" {
     assert (try parse_cli(["nonexistent"])) is .Err(_)
 }
 
+test "parse_cli supports -t and --threads across run, chat, bench, and serve" {
+    match parse_cli(["run", "m.gguf", "-p", "hi", "-t", "4"])? {
+        .Run(opts) => assert opts.threads == 4,
+        _ => assert false,
+    }
+    match parse_cli(["run", "m.gguf", "-p", "hi", "--threads=6"])? {
+        .Run(opts) => assert opts.threads == 6,
+        _ => assert false,
+    }
+    match parse_cli(["chat", "m.gguf", "--threads=6"])? {
+        .Chat(opts) => assert opts.threads == 6,
+        _ => assert false,
+    }
+    match parse_cli(["chat", "m.gguf", "-t", "1"])? {
+        .Chat(opts) => assert opts.threads == 1,
+        _ => assert false,
+    }
+    match parse_cli(["bench", "m.gguf", "-t", "6"])? {
+        .Bench(opts) => assert opts.threads == 6,
+        _ => assert false,
+    }
+    match parse_cli(["bench", "m.gguf", "--threads=8"])? {
+        .Bench(opts) => assert opts.threads == 8,
+        _ => assert false,
+    }
+    match parse_cli(["serve", "m.gguf", "--threads", "4"])? {
+        .Serve(opts) => assert opts.threads == 4,
+        _ => assert false,
+    }
+    match parse_cli(["serve", "m.gguf", "--threads=6"])? {
+        .Serve(opts) => assert opts.threads == 6,
+        _ => assert false,
+    }
+
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "--threads", "0"])) is .Err(_)
+    assert (try parse_cli(["run", "m.gguf", "-p", "hi", "-t", "0"])) is .Err(_)
+    assert (try parse_cli(["chat", "m.gguf", "--threads=0"])) is .Err(_)
+    assert (try parse_cli(["bench", "m.gguf", "--threads", "0"])) is .Err(_)
+    assert (try parse_cli(["serve", "m.gguf", "-t", "0"])) is .Err(_)
+    assert (try parse_cli(["serve", "m.gguf", "--threads"])) is .Err(_)
+    assert (try parse_cli(["bench", "m.gguf", "--threads", "nope"])) is .Err(_)
+
+    assert compute_mode_label(true, 0) == "serial"
+    assert compute_mode_label(true, 6) == "serial"
+    assert compute_mode_label(false, 1) == "serial"
+    assert compute_mode_label(false, 6) == "parallel (6 threads)"
+    assert compute_mode_label(false, 0) == "parallel"
+}
+
+test "prefix_keep_len computes clamped common prefix leaving at least one delta token" {
+    let empty: [u32] = []
+    let base: [u32] = [1, 2, 3, 4]
+    let disjoint: [u32] = [9, 8, 7]
+    let partial: [u32] = [1, 2, 9, 10]
+    let extended: [u32] = [1, 2, 3, 4, 5, 6]
+    let shorter: [u32] = [1, 2, 3]
+    let single: [u32] = [1]
+
+    assert prefix_keep_len(empty, base, 10) == 0
+    assert prefix_keep_len(base, empty, 10) == 0
+    assert prefix_keep_len(empty, empty, 10) == 0
+    assert prefix_keep_len(base, disjoint, 10) == 0
+    assert prefix_keep_len(base, partial, 10) == 2
+    assert prefix_keep_len(base, base, 10) == 3
+    assert prefix_keep_len(single, single, 10) == 0
+    assert prefix_keep_len(base, shorter, 10) == 2
+    assert prefix_keep_len(base, extended, 4) == 4
+    assert prefix_keep_len(base, extended, 2) == 2
+    assert prefix_keep_len(base, extended, 0) == 0
+}
+
 // ============================================================================
 // OpenAI Request Parsing Tests
 // ============================================================================
@@ -227,6 +299,15 @@ test "OpenAI health, models, completion, and SSE chunk payloads parse as valid J
     assert data_arr.at(0)?.get("id")?.as_str() == .Some("SmolLM2 \"135M\"")
     assert data_arr.at(0)?.get("object")?.as_str() == .Some("model")
 
+    let timings = CompletionTimings {
+        cache_n: 8,
+        prompt_n: 4,
+        prompt_ms: 12.5,
+        prompt_per_second: 320.0,
+        predicted_n: 7,
+        predicted_ms: 70.0,
+        predicted_per_second: 100.0,
+    }
     let cmpl_str = format_completion_json(
         "chatcmpl-1",
         1_700_000_000,
@@ -235,6 +316,7 @@ test "OpenAI health, models, completion, and SSE chunk payloads parse as valid J
         "stop",
         12,
         7,
+        timings,
     )
     let cmpl = std.json.Value.parse(cmpl_str)?
     assert cmpl.get("id")?.as_str() == .Some("chatcmpl-1")
@@ -249,6 +331,14 @@ test "OpenAI health, models, completion, and SSE chunk payloads parse as valid J
     assert usage.get("prompt_tokens")?.as_u64() == .Some(12)
     assert usage.get("completion_tokens")?.as_u64() == .Some(7)
     assert usage.get("total_tokens")?.as_u64() == .Some(19)
+    let t_obj = cmpl.get("timings")?
+    assert t_obj.get("cache_n")?.as_u64() == .Some(8)
+    assert t_obj.get("prompt_n")?.as_u64() == .Some(4)
+    assert t_obj.get("prompt_ms")?.as_f64() == .Some(12.5)
+    assert t_obj.get("prompt_per_second")?.as_f64() == .Some(320.0)
+    assert t_obj.get("predicted_n")?.as_u64() == .Some(7)
+    assert t_obj.get("predicted_ms")?.as_f64() == .Some(70.0)
+    assert t_obj.get("predicted_per_second")?.as_f64() == .Some(100.0)
 
     let delta_str = format_sse_chunk_json("chatcmpl-1", 1_700_000_000, "smollm2", .Some("hello\nworld"), .None)
     let delta = std.json.Value.parse(delta_str)?

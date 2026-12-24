@@ -1,4 +1,4 @@
-/// Zero-allocation decoder-only transformer forward pass (Llama 2/3, Qwen2/2.5, SmolLM2, Mistral).
+/// Zero-allocation decoder-only transformer forward pass (Llama 2/3, Qwen2/2.5, Qwen3, SmolLM2, Mistral).
 ///
 /// The entire autoregressive step lives in one readable file, declares `needs { Compute }`,
 /// touches zero global state, uses zero `unsafe`, and performs **zero heap allocations**
@@ -48,36 +48,43 @@ pub fn forward_token(
     let sin_row = s.rope_sin[rope_off..rope_off + rope_half]
     let gqa_ratio = config.n_heads / config.n_kv_heads
     let inv_sqrt_head = 1.0 / config.head_dim.to_f32().sqrt()
+    let q_end = config.q_dim
+    let k_end = q_end + config.kv_dim
+    let v_end = k_end + config.kv_dim
 
-    // 2. Transformer blocks.
+    // 2. Transformer blocks (4 fused parallel dispatches per layer: QKV, O, SwiGLU, Down).
     for l in 0..config.n_layers {
         let lw = weights.layers[l]
 
-        // 2a. Pre-attention RMSNorm + QKV projections (quantize `s.xb` once for all three).
+        // 2a. Pre-attention RMSNorm + fused QKV projection (quantize `s.xb` once).
         rms_norm(mut s.xb, s.x, lw.attn_norm, data, config.rms_norm_eps)
-        if needs_q8_act(lw.wq.quant) || needs_q8_act(lw.wk.quant) || needs_q8_act(lw.wv.quant) {
-            quantize_row_q8_0(s.xb, mut s.q8_act)
-        }
-        Compute.matvec(mut s.q, lw.wq, data, s.xb, s.q8_act)
-        Compute.matvec(mut s.k, lw.wk, data, s.xb, s.q8_act)
-        Compute.matvec(mut s.v, lw.wv, data, s.xb, s.q8_act)
+        quantize_for_weights_3(s.xb, lw.wq.quant, lw.wk.quant, lw.wv.quant, mut s.q8_act)
+        Compute.matvec_qkv(mut s.qkv, lw.wq, lw.wk, lw.wv, data, s.xb, s.q8_act)
 
-        if lw.bq is .Some(b) { add_bias_inplace(mut s.q, b, data) }
-        if lw.bk is .Some(b) { add_bias_inplace(mut s.k, b, data) }
-        if lw.bv is .Some(b) { add_bias_inplace(mut s.v, b, data) }
+        if lw.bq is .Some(b) { add_bias_inplace(mut s.qkv[0..q_end], b, data) }
+        if lw.bk is .Some(b) { add_bias_inplace(mut s.qkv[q_end..k_end], b, data) }
+        if lw.bv is .Some(b) { add_bias_inplace(mut s.qkv[k_end..v_end], b, data) }
+
+        // Optional per-head Q/K RMSNorm (Qwen3) before RoPE.
+        if lw.q_norm is .Some(qn) {
+            rms_norm_heads_inplace(mut s.qkv[0..q_end], config.n_heads, config.head_dim, qn, data, config.rms_norm_eps)
+        }
+        if lw.k_norm is .Some(kn) {
+            rms_norm_heads_inplace(mut s.qkv[q_end..k_end], config.n_kv_heads, config.head_dim, kn, data, config.rms_norm_eps)
+        }
 
         // 2b. Rotary position embeddings on Q and K.
-        apply_rope(mut s.q, config.n_heads, config.head_dim, config.rope_dim, config.rope_style, cos_row, sin_row)
-        apply_rope(mut s.k, config.n_kv_heads, config.head_dim, config.rope_dim, config.rope_style, cos_row, sin_row)
+        apply_rope(mut s.qkv[0..q_end], config.n_heads, config.head_dim, config.rope_dim, config.rope_style, cos_row, sin_row)
+        apply_rope(mut s.qkv[q_end..k_end], config.n_kv_heads, config.head_dim, config.rope_dim, config.rope_style, cos_row, sin_row)
 
         // 2c. Store K and V into the F16 KV cache at `(l, pos)`.
         let kv_slot = kv.slot_offset(l, pos)
         for i in 0..config.kv_dim {
-            kv.keys[kv_slot + i] = s.k[i].to_f16()
-            kv.values[kv_slot + i] = s.v[i].to_f16()
+            kv.keys[kv_slot + i] = s.qkv[q_end + i].to_f16()
+            kv.values[kv_slot + i] = s.qkv[k_end + i].to_f16()
         }
 
-        // 2d. Grouped-Query Attention across all query heads.
+        // 2d. Grouped-Query Attention across all query heads (hardware f16x4 FMA).
         let layer_kv_base = l * kv.max_seq_len * kv.kv_dim
         let seq_len = pos + 1
         for h in 0..config.n_heads {
@@ -85,12 +92,11 @@ pub fn forward_token(
             let q_off = h * config.head_dim
             let kv_h_off = kv_h * config.head_dim
             let att_off = h * config.max_seq_len
-            let q_head = s.q[q_off..q_off + config.head_dim]
+            let q_head = s.qkv[q_off..q_off + config.head_dim]
 
             for t in 0..seq_len {
                 let k_off = layer_kv_base + t * kv.kv_dim + kv_h_off
-                let score = dot_f32_f16(q_head, kv.keys[k_off..k_off + config.head_dim])
-                s.att[att_off + t] = score * inv_sqrt_head
+                s.att[att_off + t] = dot_f32_f16(q_head, kv.keys[k_off..k_off + config.head_dim]) * inv_sqrt_head
             }
             softmax_inplace(mut s.att[att_off..att_off + seq_len])
 
@@ -98,9 +104,8 @@ pub fn forward_token(
                 s.xb2[q_off + d] = 0.0
             }
             for t in 0..seq_len {
-                let w = s.att[att_off + t]
                 let v_off = layer_kv_base + t * kv.kv_dim + kv_h_off
-                axpy_f16(mut s.xb2[q_off..q_off + config.head_dim], w, kv.values[v_off..v_off + config.head_dim])
+                axpy_f16(mut s.xb2[q_off..q_off + config.head_dim], s.att[att_off + t], kv.values[v_off..v_off + config.head_dim])
             }
         }
 
@@ -109,14 +114,10 @@ pub fn forward_token(
         Compute.matvec(mut s.xb, lw.wo, data, s.xb2[0..config.q_dim], s.q8_act)
         residual_add(mut s.x, s.xb)
 
-        // 2f. Pre-FFN RMSNorm + SwiGLU MLP + residual connection.
+        // 2f. Pre-FFN RMSNorm + fused SwiGLU MLP + down projection + residual.
         rms_norm(mut s.xb, s.x, lw.ffn_norm, data, config.rms_norm_eps)
-        if needs_q8_act(lw.w_gate.quant) || needs_q8_act(lw.w_up.quant) {
-            quantize_row_q8_0(s.xb, mut s.q8_act)
-        }
-        Compute.matvec(mut s.hb, lw.w_gate, data, s.xb, s.q8_act)
-        Compute.matvec(mut s.hb2, lw.w_up, data, s.xb, s.q8_act)
-        swiglu_inplace(mut s.hb, s.hb2)
+        quantize_for_weights_2(s.xb, lw.w_gate.quant, lw.w_up.quant, mut s.q8_act)
+        Compute.matvec_swiglu(mut s.hb, lw.w_gate, lw.w_up, data, s.xb, s.q8_act)
 
         quantize_for_weight(s.hb, lw.w_down.quant, mut s.q8_act)
         Compute.matvec(mut s.xb, lw.w_down, data, s.hb, s.q8_act)

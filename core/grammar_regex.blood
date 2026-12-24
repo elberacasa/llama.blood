@@ -1,0 +1,610 @@
+/// Precomputed-closure Thompson 256-state bitset NFA for `ConstraintKind.Regex`.
+///
+/// Compiles regular expressions (literals, `.`, `[...]` / `[^...]`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`,
+/// grouping `(...)`, alternation `|`, quantifiers `*`/`+`/`?`, anchors `^`/`$`) into a flat
+/// epsilon-pruned NFA whose runtime state is a 4x`u64` stack bitset (zero heap allocations on
+/// every byte step).
+namespace llama.core
+
+/// Maximum NFA states in a compiled regex (`4 * 64 = 256` bits).
+priv const MAX_REGEX_STATES: u64 = 256
+
+/// Maximum group nesting depth while parsing a regex pattern.
+priv const MAX_REGEX_DEPTH: u64 = 32
+
+/// Sentinel indicating no outgoing NFA transition.
+priv const RX_NONE: u16 = 0xffff
+
+priv const RX_MATCH: u8 = 0
+priv const RX_SPLIT: u8 = 1
+priv const RX_BYTE: u8 = 2
+priv const RX_CLASS: u8 = 3
+
+// ============================================================================
+// 256-Bit Byte Bitmap Helpers (shared across `llama.core` grammar engines)
+// ============================================================================
+
+@inline
+priv fn bm_empty() -> [u64; 4] {
+    [0, 0, 0, 0]
+}
+
+@inline
+priv fn bm_set(mut bm: [u64; 4], b: u8) {
+    let w: u64 = (b >> 6).to_u64()
+    bm[w] |= 1u64 << (b & 63).to_u64()
+}
+
+@inline
+priv fn bm_has(bm: [u64; 4], b: u8) -> bool {
+    let w: u64 = (b >> 6).to_u64()
+    (bm[w] & (1u64 << (b & 63).to_u64())) != 0
+}
+
+priv fn bm_set_range(mut bm: [u64; 4], lo: u8, hi: u8) {
+    for c in lo.to_u64()..=hi.to_u64() {
+        bm_set(mut bm, c.to_u8())
+    }
+}
+
+priv fn bm_invert(mut bm: [u64; 4]) {
+    for i in 0..4 {
+        bm[i] = ~bm[i]
+    }
+}
+
+@inline
+priv fn bm_or_into(mut dst: [u64; 4], src: [u64; 4]) {
+    dst[0] |= src[0]
+    dst[1] |= src[1]
+    dst[2] |= src[2]
+    dst[3] |= src[3]
+}
+
+@inline
+priv fn bm_is_empty(bm: [u64; 4]) -> bool {
+    (bm[0] | bm[1] | bm[2] | bm[3]) == 0
+}
+
+// ============================================================================
+// Thompson Bitset NFA Data Structures & Compiler
+// ============================================================================
+
+@derive(Copy, Eq)
+priv struct ByteClass {
+    bits: [u64; 4],
+}
+
+@derive(Copy, Eq)
+priv struct RegexNode {
+    kind: u8,
+    byte: u8,
+    out1: u16,
+    out2: u16,
+    class_idx: u16,
+}
+
+/// Active NFA state set represented as a 256-bit stack bitset.
+@derive(Copy, Eq)
+priv struct RegexState {
+    bits: [u64; 4],
+}
+
+/// Compiled Thompson NFA with precomputed epsilon closures for zero-alloc stepping.
+priv struct RegexNfa {
+    nodes: Vec<RegexNode>,
+    classes: Vec<ByteClass>,
+    eps: Vec<RegexState>,
+    start: RegexState,
+    match_state: u16,
+}
+
+priv struct RegexBuilder {
+    nodes: Vec<RegexNode>,
+    classes: Vec<ByteClass>,
+}
+
+@inline
+priv fn empty_regex_state() -> RegexState {
+    RegexState { bits: bm_empty() }
+}
+
+priv fn empty_regex_nfa() -> RegexNfa {
+    RegexNfa {
+        nodes: [],
+        classes: [],
+        eps: [],
+        start: empty_regex_state(),
+        match_state: RX_NONE,
+    }
+}
+
+priv fn rx_add_node(mut b: RegexBuilder, node: RegexNode) -> u16 fails { Error } {
+    if b.nodes.len() >= MAX_REGEX_STATES {
+        fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+    }
+    let id: u16 = b.nodes.len().to_u16()
+    b.nodes.push(node)
+    id
+}
+
+priv fn rx_add_eps(mut b: RegexBuilder) -> u16 fails { Error } {
+    rx_add_node(mut b, RegexNode {
+        kind: RX_SPLIT,
+        byte: 0,
+        out1: RX_NONE,
+        out2: RX_NONE,
+        class_idx: 0,
+    })?
+}
+
+priv fn rx_add_split(mut b: RegexBuilder, out1: u16, out2: u16) -> u16 fails { Error } {
+    rx_add_node(mut b, RegexNode {
+        kind: RX_SPLIT,
+        byte: 0,
+        out1,
+        out2,
+        class_idx: 0,
+    })?
+}
+
+priv fn rx_add_class(mut b: RegexBuilder, bits: [u64; 4]) -> u16 {
+    let idx: u16 = b.classes.len().to_u16()
+    b.classes.push(ByteClass { bits })
+    idx
+}
+
+priv fn rx_set_shorthand(mut bm: [u64; 4], ch: u8) -> bool {
+    if ch == 'd' {
+        bm_set_range(mut bm, '0', '9')
+        true
+    } else if ch == 'D' {
+        let tmp: [u64; 4] = bm_empty()
+        bm_set_range(mut tmp, '0', '9')
+        bm_invert(mut tmp)
+        bm_or_into(mut bm, tmp)
+        true
+    } else if ch == 'w' {
+        bm_set_range(mut bm, '0', '9')
+        bm_set_range(mut bm, 'A', 'Z')
+        bm_set_range(mut bm, 'a', 'z')
+        bm_set(mut bm, '_')
+        true
+    } else if ch == 'W' {
+        let tmp: [u64; 4] = bm_empty()
+        bm_set_range(mut tmp, '0', '9')
+        bm_set_range(mut tmp, 'A', 'Z')
+        bm_set_range(mut tmp, 'a', 'z')
+        bm_set(mut tmp, '_')
+        bm_invert(mut tmp)
+        bm_or_into(mut bm, tmp)
+        true
+    } else if ch == 's' {
+        bm_set(mut bm, ' ')
+        bm_set(mut bm, '\t')
+        bm_set(mut bm, '\n')
+        bm_set(mut bm, '\r')
+        true
+    } else if ch == 'S' {
+        let tmp: [u64; 4] = bm_empty()
+        bm_set(mut tmp, ' ')
+        bm_set(mut tmp, '\t')
+        bm_set(mut tmp, '\n')
+        bm_set(mut tmp, '\r')
+        bm_invert(mut tmp)
+        bm_or_into(mut bm, tmp)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn rx_escape_byte(ch: u8) -> u8 {
+    if ch == 'n' {
+        '\n'
+    } else if ch == 't' {
+        '\t'
+    } else if ch == 'r' {
+        '\r'
+    } else {
+        ch
+    }
+}
+
+priv fn rx_parse_class(src: [u8], mut pos: u64, mut b: RegexBuilder) -> (u16, u16) fails { Error } {
+    pos += 1
+    let negated: bool = false
+    if pos < src.len() && src[pos] == '^' {
+        negated = true
+        pos += 1
+    }
+    let bm: [u64; 4] = bm_empty()
+    let first: bool = true
+    let closed: bool = false
+    while pos < src.len() {
+        let c: u8 = src[pos]
+        if c == ']' && !first {
+            pos += 1
+            closed = true
+            break
+        }
+        first = false
+        let is_single: bool = false
+        let single_val: u8 = 0
+        if c == '\\' {
+            pos += 1
+            if pos >= src.len() {
+                fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+            }
+            let esc: u8 = src[pos]
+            pos += 1
+            if !rx_set_shorthand(mut bm, esc) {
+                single_val = rx_escape_byte(esc)
+                is_single = true
+            }
+        } else {
+            single_val = c
+            is_single = true
+            pos += 1
+        }
+        if is_single {
+            if pos + 1 < src.len() && src[pos] == '-' && src[pos + 1] != ']' {
+                pos += 1
+                let hi_byte: u8 = src[pos]
+                let hi: u8 = if hi_byte == '\\' {
+                    pos += 1
+                    if pos >= src.len() {
+                        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+                    }
+                    let e2: u8 = src[pos]
+                    pos += 1
+                    let dummy: [u64; 4] = bm_empty()
+                    if rx_set_shorthand(mut dummy, e2) {
+                        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+                    }
+                    rx_escape_byte(e2)
+                } else {
+                    pos += 1
+                    hi_byte
+                }
+                if hi < single_val {
+                    fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+                }
+                bm_set_range(mut bm, single_val, hi)
+            } else {
+                bm_set(mut bm, single_val)
+            }
+        }
+    }
+    if !closed {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    if negated {
+        bm_invert(mut bm)
+    }
+    let cid: u16 = rx_add_class(mut b, bm)
+    let exit: u16 = rx_add_eps(mut b)?
+    let entry: u16 = rx_add_node(mut b, RegexNode {
+        kind: RX_CLASS,
+        byte: 0,
+        out1: exit,
+        out2: RX_NONE,
+        class_idx: cid,
+    })?
+    (entry, exit)
+}
+
+priv fn rx_parse_atom(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    if pos >= src.len() {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    let c: u8 = src[pos]
+    if c == '(' {
+        if depth >= MAX_REGEX_DEPTH {
+            fail .GrammarError { code: GRAMMAR_ERR_LIMIT }
+        }
+        pos += 1
+        let inner: (u16, u16) = rx_parse_alt(src, mut pos, mut b, depth + 1)?
+        if pos >= src.len() || src[pos] != ')' {
+            fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+        }
+        pos += 1
+        inner
+    } else if c == '[' {
+        rx_parse_class(src, mut pos, mut b)?
+    } else if c == '.' {
+        pos += 1
+        let bm: [u64; 4] = bm_empty()
+        bm_set(mut bm, '\n')
+        bm_invert(mut bm)
+        let cid: u16 = rx_add_class(mut b, bm)
+        let exit: u16 = rx_add_eps(mut b)?
+        let entry: u16 = rx_add_node(mut b, RegexNode {
+            kind: RX_CLASS,
+            byte: 0,
+            out1: exit,
+            out2: RX_NONE,
+            class_idx: cid,
+        })?
+        (entry, exit)
+    } else if c == '\\' {
+        pos += 1
+        if pos >= src.len() {
+            fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+        }
+        let esc: u8 = src[pos]
+        pos += 1
+        let bm: [u64; 4] = bm_empty()
+        if rx_set_shorthand(mut bm, esc) {
+            let cid: u16 = rx_add_class(mut b, bm)
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_node(mut b, RegexNode {
+                kind: RX_CLASS,
+                byte: 0,
+                out1: exit,
+                out2: RX_NONE,
+                class_idx: cid,
+            })?
+            (entry, exit)
+        } else {
+            let lit: u8 = rx_escape_byte(esc)
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_node(mut b, RegexNode {
+                kind: RX_BYTE,
+                byte: lit,
+                out1: exit,
+                out2: RX_NONE,
+                class_idx: 0,
+            })?
+            (entry, exit)
+        }
+    } else if c == '^' || c == '$' {
+        // Whole-string matching is implicitly anchored; allow `^`/`$` at outer boundaries.
+        pos += 1
+        let e: u16 = rx_add_eps(mut b)?
+        (e, e)
+    } else if c == '*' || c == '+' || c == '?' || c == ')' || c == '|' {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    } else {
+        pos += 1
+        let exit: u16 = rx_add_eps(mut b)?
+        let entry: u16 = rx_add_node(mut b, RegexNode {
+            kind: RX_BYTE,
+            byte: c,
+            out1: exit,
+            out2: RX_NONE,
+            class_idx: 0,
+        })?
+        (entry, exit)
+    }
+}
+
+priv fn rx_parse_quant(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    let frag: (u16, u16) = rx_parse_atom(src, mut pos, mut b, depth)?
+    while pos < src.len() {
+        let q: u8 = src[pos]
+        if q == '*' {
+            pos += 1
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_split(mut b, frag.0, exit)?
+            b.nodes[frag.1.to_u64()].out1 = frag.0
+            b.nodes[frag.1.to_u64()].out2 = exit
+            frag = (entry, exit)
+        } else if q == '+' {
+            pos += 1
+            let exit: u16 = rx_add_eps(mut b)?
+            b.nodes[frag.1.to_u64()].out1 = frag.0
+            b.nodes[frag.1.to_u64()].out2 = exit
+            frag = (frag.0, exit)
+        } else if q == '?' {
+            pos += 1
+            let exit: u16 = rx_add_eps(mut b)?
+            let entry: u16 = rx_add_split(mut b, frag.0, exit)?
+            b.nodes[frag.1.to_u64()].out1 = exit
+            frag = (entry, exit)
+        } else {
+            break
+        }
+    }
+    frag
+}
+
+priv fn rx_parse_concat(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    if pos >= src.len() || src[pos] == '|' || src[pos] == ')' {
+        let e: u16 = rx_add_eps(mut b)?
+        return (e, e)
+    }
+    let cur: (u16, u16) = rx_parse_quant(src, mut pos, mut b, depth)?
+    while pos < src.len() && src[pos] != '|' && src[pos] != ')' {
+        let nxt: (u16, u16) = rx_parse_quant(src, mut pos, mut b, depth)?
+        b.nodes[cur.1.to_u64()].out1 = nxt.0
+        cur = (cur.0, nxt.1)
+    }
+    cur
+}
+
+priv fn rx_parse_alt(
+    src: [u8],
+    mut pos: u64,
+    mut b: RegexBuilder,
+    depth: u64,
+) -> (u16, u16) fails { Error } {
+    let cur: (u16, u16) = rx_parse_concat(src, mut pos, mut b, depth)?
+    while pos < src.len() && src[pos] == '|' {
+        pos += 1
+        let rhs: (u16, u16) = rx_parse_concat(src, mut pos, mut b, depth)?
+        let entry: u16 = rx_add_split(mut b, cur.0, rhs.0)?
+        let exit: u16 = rx_add_eps(mut b)?
+        b.nodes[cur.1.to_u64()].out1 = exit
+        b.nodes[rhs.1.to_u64()].out1 = exit
+        cur = (entry, exit)
+    }
+    cur
+}
+
+@inline
+priv fn rx_state_set(mut st: RegexState, idx: u16) {
+    let u: u64 = idx.to_u64()
+    st.bits[u >> 6] |= 1u64 << (u & 63)
+}
+
+@inline
+priv fn rx_state_has(st: RegexState, idx: u16) -> bool {
+    let u: u64 = idx.to_u64()
+    (st.bits[u >> 6] & (1u64 << (u & 63))) != 0
+}
+
+/// Compiles `pattern` into a precomputed-closure [[RegexNfa]] (at most 256 states).
+priv fn compile_regex(pattern: [u8]) -> RegexNfa fails { Error } {
+    if pattern.len() == 0 {
+        fail .GrammarError { code: GRAMMAR_ERR_ARGS }
+    }
+    let b = RegexBuilder { nodes: [], classes: [] }
+    let pos: u64 = 0
+    let root: (u16, u16) = rx_parse_alt(pattern, mut pos, mut b, 0)?
+    if pos != pattern.len() {
+        fail .GrammarError { code: GRAMMAR_ERR_INVALID }
+    }
+    b.nodes[root.1.to_u64()].kind = RX_MATCH
+
+    // Precompute epsilon closure for every NFA state, keeping only RX_BYTE / RX_CLASS / RX_MATCH.
+    let n: u64 = b.nodes.len()
+    let eps: Vec<RegexState> = Vec.with_capacity<RegexState>(n)
+    for s in 0..n {
+        let closure = empty_regex_state()
+        rx_state_set(mut closure, s.to_u16())
+        loop {
+            let changed: bool = false
+            for w in 0..4 {
+                let rem: u64 = closure.bits[w]
+                while rem != 0 {
+                    let bit: u64 = rem.trailing_zeros()
+                    rem &= rem - 1
+                    let idx: u64 = (w << 6) | bit
+                    let node: RegexNode = b.nodes[idx]
+                    if node.kind == RX_SPLIT {
+                        if node.out1 != RX_NONE && !rx_state_has(closure, node.out1) {
+                            rx_state_set(mut closure, node.out1)
+                            changed = true
+                        }
+                        if node.out2 != RX_NONE && !rx_state_has(closure, node.out2) {
+                            rx_state_set(mut closure, node.out2)
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if !changed { break }
+        }
+        // Strip pure epsilon-split bits so runtime stepping visits only active matchers.
+        let pruned = empty_regex_state()
+        for w in 0..4 {
+            let rem: u64 = closure.bits[w]
+            while rem != 0 {
+                let bit: u64 = rem.trailing_zeros()
+                rem &= rem - 1
+                let idx: u64 = (w << 6) | bit
+                if b.nodes[idx].kind != RX_SPLIT {
+                    rx_state_set(mut pruned, idx.to_u16())
+                }
+            }
+        }
+        eps.push(pruned)
+    }
+
+    let start: RegexState = eps[root.0.to_u64()]
+    RegexNfa {
+        nodes: move b.nodes,
+        classes: move b.classes,
+        eps: move eps,
+        start,
+        match_state: root.1,
+    }
+}
+
+// ============================================================================
+// Runtime Regex Stepper (Zero Heap Allocations)
+// ============================================================================
+
+/// Returns `true` when `st` contains the NFA's accepting state and a stop token may be emitted.
+@inline
+priv fn regex_can_finish(rx: RegexNfa, st: RegexState) -> bool {
+    rx.match_state != RX_NONE && rx_state_has(st, rx.match_state)
+}
+
+/// Computes the exact 256-bit bitmap of allowed next bytes from `st`.
+priv fn regex_allowed_first_bytes(rx: RegexNfa, st: RegexState) -> [u64; 4] {
+    let bm: [u64; 4] = bm_empty()
+    for w in 0..4 {
+        let rem: u64 = st.bits[w]
+        while rem != 0 {
+            let bit: u64 = rem.trailing_zeros()
+            rem &= rem - 1
+            let idx: u64 = (w << 6) | bit
+            let node: RegexNode = rx.nodes[idx]
+            if node.kind == RX_BYTE {
+                bm_set(mut bm, node.byte)
+            } else if node.kind == RX_CLASS {
+                bm_or_into(mut bm, rx.classes[node.class_idx.to_u64()].bits)
+            }
+        }
+    }
+    bm
+}
+
+/// Advances `st` by one byte `b` with zero heap allocations, returning `.None` if rejected.
+priv fn regex_step_byte(rx: RegexNfa, st: RegexState, b: u8) -> Option<RegexState> {
+    let nxt: [u64; 4] = bm_empty()
+    for w in 0..4 {
+        let rem: u64 = st.bits[w]
+        while rem != 0 {
+            let bit: u64 = rem.trailing_zeros()
+            rem &= rem - 1
+            let idx: u64 = (w << 6) | bit
+            let node: RegexNode = rx.nodes[idx]
+            let hit: bool = if node.kind == RX_BYTE {
+                node.byte == b
+            } else if node.kind == RX_CLASS {
+                bm_has(rx.classes[node.class_idx.to_u64()].bits, b)
+            } else {
+                false
+            }
+            if hit && node.out1 != RX_NONE {
+                bm_or_into(mut nxt, rx.eps[node.out1.to_u64()].bits)
+            }
+        }
+    }
+    if bm_is_empty(nxt) {
+        .None
+    } else {
+        .Some(RegexState { bits: nxt })
+    }
+}
+
+/// Advances `st` over every byte in `bytes`, returning `.None` on the first rejected byte.
+@inline
+priv fn regex_step_bytes(rx: RegexNfa, st: RegexState, bytes: [u8]) -> Option<RegexState> {
+    let cur: RegexState = st
+    for b in bytes {
+        let .Some(nxt) = regex_step_byte(rx, cur, b) else {
+            return .None
+        }
+        cur = nxt
+    }
+    .Some(cur)
+}

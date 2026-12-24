@@ -448,12 +448,9 @@ test "ScratchState sizes, Q8ActBuf rounding, KvCache clear, and RoPE table value
     assert st.x.len() == 16
     assert st.xb.len() == 16
     assert st.xb2.len() == 16
-    assert st.q.len() == 16
-    assert st.k.len() == 8
-    assert st.v.len() == 8
+    assert st.qkv.len() == 16 + 8 + 8
     assert st.att.len() == 4 * 8
     assert st.hb.len() == 24
-    assert st.hb2.len() == 24
     assert st.logits.len() == 20
     assert st.q8_act.qs.len() == 32
     assert st.q8_act.scales.len() == 1

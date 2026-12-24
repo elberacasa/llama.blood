@@ -97,6 +97,8 @@ pub fn ModelWeights.from_gguf(data: [u8], mut config: ModelConfig) -> ModelWeigh
         let bq = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_q.bias", config.q_dim, 1)?
         let bk = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_k.bias", config.kv_dim, 1)?
         let bv = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_v.bias", config.kv_dim, 1)?
+        let q_norm = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_q_norm.weight", config.head_dim, 1)?
+        let k_norm = resolve_optional_tensor(tensors, info, data, "blk.${l}.attn_k_norm.weight", config.head_dim, 1)?
         let ffn_norm = resolve_tensor(tensors, info, data, "blk.${l}.ffn_norm.weight", config.n_embd, 1)?
         let w_gate = resolve_tensor(tensors, info, data, "blk.${l}.ffn_gate.weight", config.n_embd, config.n_ff)?
         let w_up = resolve_tensor(tensors, info, data, "blk.${l}.ffn_up.weight", config.n_embd, config.n_ff)?
@@ -111,6 +113,8 @@ pub fn ModelWeights.from_gguf(data: [u8], mut config: ModelConfig) -> ModelWeigh
             bq,
             bk,
             bv,
+            q_norm,
+            k_norm,
             ffn_norm,
             w_gate,
             w_up,

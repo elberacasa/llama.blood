@@ -33,6 +33,8 @@ pub enum Arch {
     Llama,
     /// Qwen2 / Qwen2.5 (split-half NeoX RoPE, optional QKV bias).
     Qwen2,
+    /// Qwen3 (split-half NeoX RoPE, per-head Q/K RMSNorm).
+    Qwen3,
 }
 
 /// Rotary position embedding pairing layout.
@@ -180,6 +182,8 @@ pub struct LayerWeights {
     pub bq: Option<TensorSpan>,
     pub bk: Option<TensorSpan>,
     pub bv: Option<TensorSpan>,
+    pub q_norm: Option<TensorSpan>,
+    pub k_norm: Option<TensorSpan>,
     pub ffn_norm: TensorSpan,
     pub w_gate: TensorSpan,
     pub w_up: TensorSpan,
@@ -196,16 +200,21 @@ pub struct ModelWeights {
     pub layers: Vec<LayerWeights>,
 }
 
-/// Pre-quantized `Q8_0` activation buffer reused across projections without heap allocation.
+/// Pre-quantized `Q8_0` (32-elem) and `Q8_K` (256-elem) activation buffer reused across
+/// projections without heap allocation.
 ///
-/// Storing `qs` (signed `i8`), per-block `scales` (`f32`), and per-block `bsums` (`i32` sum of
-/// each 32-element block's `qs`) lets `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K` matvecs all share one
-/// quantized activation pass and execute via hardware `std.simd.i8x16.sdot`.
+/// `Q4_0`, `Q5_0`, and `Q8_0` consume the 32-element `qs`/`scales` slices, while K-quant
+/// formats (`Q4_K`, `Q5_K`, `Q6_K`) consume the 256-element `k_qs`/`k_scales`/`k_bsums`
+/// slices so their 256-weight super-blocks execute as pure integer `i8x16.sdot` loops with
+/// only 1–2 float FMAs per super-block.
 pub struct Q8ActBuf {
     pub qs: Vec<i8>,
     pub scales: Vec<f32>,
     pub bsums: Vec<i32>,
     pub len: u64,
+    pub k_qs: Vec<i8>,
+    pub k_scales: Vec<f32>,
+    pub k_bsums: Vec<i32>,
 }
 
 /// Pre-allocated activation scratchpad owned by an inference session.
@@ -216,12 +225,9 @@ pub struct ScratchState {
     pub x: Vec<f32>,
     pub xb: Vec<f32>,
     pub xb2: Vec<f32>,
-    pub q: Vec<f32>,
-    pub k: Vec<f32>,
-    pub v: Vec<f32>,
+    pub qkv: Vec<f32>,
     pub att: Vec<f32>,
     pub hb: Vec<f32>,
-    pub hb2: Vec<f32>,
     pub logits: Vec<f32>,
     pub q8_act: Q8ActBuf,
     pub rope_cos: Vec<f32>,

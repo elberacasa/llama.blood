@@ -41,6 +41,7 @@ pub struct Session {
     pub generated_tokens: u64,
     priv pending_token: Option<u32>,
     priv decode_buf: std.bytes.Bytes,
+    priv batch_scratch: Option<BatchScratch>,
 }
 
 /// Loads config, zero-copy weight spans, tokenizer, and pre-allocated state from a GGUF buffer.
@@ -71,6 +72,7 @@ pub fn Session.from_gguf(
         generated_tokens: 0,
         pending_token: .None,
         decode_buf: std.bytes.Bytes.with_capacity(64),
+        batch_scratch: .None,
     }
 }
 
@@ -87,6 +89,27 @@ pub fn Session.reset(mut sess: Session, seed: u64) {
     sess.decode_buf.clear()
     sess.pos = 0
     sess.prompt_tokens = 0
+    sess.generated_tokens = 0
+    sess.pending_token = .None
+}
+
+/// Rewinds the session to `keep_pos` while preserving existing KV cache entries `0..keep_pos`.
+///
+/// Used by multi-turn servers to reuse common prompt/history prefixes without re-evaluating
+/// unchanged tokens. Callers must prefill at least one delta token afterward so `state.logits`
+/// is populated before calling [[Session.step]] or [[Session.step_id]].
+pub fn Session.rewind(mut sess: Session, keep_pos: u64, seed: u64) {
+    let clamped = std.num.min(keep_pos, sess.pos)
+    sess.sampler.reset(seed)
+    let g_owned = std.mem.replace(mut sess.grammar, .None)
+    if g_owned is .Some(ge) {
+        ge.reset()
+        sess.grammar = .Some(move ge)
+    }
+    sess.decoder.clear()
+    sess.decode_buf.clear()
+    sess.pos = clamped
+    sess.prompt_tokens = clamped
     sess.generated_tokens = 0
     sess.pending_token = .None
 }
@@ -119,7 +142,8 @@ pub fn Session.clear_constraint(mut sess: Session) {
     }
 }
 
-/// Prefills `tokens` into the KV cache, skipping `lm_head` on intermediate tokens for speed.
+/// Prefills `tokens` into the KV cache in 8-token weight-reusing GEMM batches, skipping
+/// `lm_head` on all intermediate tokens for maximum prompt throughput.
 ///
 /// Leaves `sess.state.logits` hot for the first generated token.
 pub fn Session.prefill_tokens(
@@ -142,12 +166,48 @@ pub fn Session.prefill_tokens(
     if sess.pos + n > sess.config.max_seq_len {
         fail .ContextFull { max_seq_len: sess.config.max_seq_len }
     }
-    for i in 0..n {
-        let tok = tokens[i]
-        let mode = if i + 1 == n { ForwardMode.Decode } else { ForwardMode.Prefill }
-        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, tok, sess.pos, mode)?
+    if n == 1 {
+        let tok = tokens[0]
+        forward_token(sess.config, sess.weights, data, mut sess.kv, mut sess.state, tok, sess.pos, .Decode)?
         sess.sampler.record_token(tok)
         sess.pos += 1
+        sess.prompt_tokens += 1
+        return 1
+    }
+
+    // Lazily allocate reusable BatchScratch once per session (0 allocs on subsequent turns/decode).
+    let bs = match std.mem.replace(mut sess.batch_scratch, .None) {
+        .Some(existing) => existing,
+        .None => BatchScratch.new(sess.config),
+    }
+    let idx: u64 = 0
+    let batch_res = try {
+        while idx < n {
+            let step = std.num.min(PREFILL_BATCH_CAP, n - idx)
+            let is_last = idx + step == n
+            let mode = if is_last { ForwardMode.Decode } else { ForwardMode.Prefill }
+            forward_batch(
+                sess.config,
+                sess.weights,
+                data,
+                mut sess.kv,
+                mut sess.state,
+                mut bs,
+                tokens[idx..idx + step],
+                sess.pos,
+                mode,
+            )?
+            for j in 0..step {
+                sess.sampler.record_token(tokens[idx + j])
+            }
+            sess.pos += step
+            idx += step
+        }
+    }
+    sess.batch_scratch = .Some(move bs)
+    match batch_res {
+        .Ok(_) => ()
+        .Err(e) => fail e
     }
     sess.prompt_tokens += n
     n

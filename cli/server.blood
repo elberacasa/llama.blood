@@ -29,6 +29,35 @@ pub struct ApiError {
     pub message: str,
 }
 
+/// Prompt-cache reuse and token throughput timings emitted on `/v1/chat/completions`.
+@derive(Copy, Eq, Show)
+pub struct CompletionTimings {
+    pub cache_n: u64 = 0,
+    pub prompt_n: u64 = 0,
+    pub prompt_ms: f64 = 0.0,
+    pub prompt_per_second: f64 = 0.0,
+    pub predicted_n: u64 = 0,
+    pub predicted_ms: f64 = 0.0,
+    pub predicted_per_second: f64 = 0.0,
+}
+
+/// Computes how many leading KV-cache entries from `cached` can be reused for `next`.
+///
+/// Clamps the longest common prefix by `max_pos` and leaves at least 1 trailing delta token
+/// when `next` is non-empty so `.Decode` always refreshes `state.logits`.
+pub fn prefix_keep_len(cached: [u32], next: [u32], max_pos: u64) -> u64 {
+    if cached.is_empty() || next.is_empty() || max_pos == 0 {
+        return 0
+    }
+    let limit = std.num.min(std.num.min(cached.len(), next.len()), max_pos)
+    let cap = std.num.min(limit, next.len() - 1)
+    let keep: u64 = 0
+    while keep < cap && cached[keep] == next[keep] {
+        keep += 1
+    }
+    keep
+}
+
 /// Parses `--host` and `--port` into a [[std.sys.SocketAddr]].
 pub fn parse_bind_addr(host: str, port: u16) -> std.sys.SocketAddr fails { Error } {
     if host == "localhost" {
@@ -279,6 +308,7 @@ pub fn format_completion_json(
     finish_reason: str,
     prompt_tokens: u64,
     completion_tokens: u64,
+    timings: CompletionTimings,
 ) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
@@ -303,6 +333,16 @@ pub fn format_completion_json(
     w.field_u64("prompt_tokens", prompt_tokens)
     w.field_u64("completion_tokens", completion_tokens)
     w.field_u64("total_tokens", prompt_tokens + completion_tokens)
+    w.end_object()
+    w.key("timings")
+    w.begin_object()
+    w.field_u64("cache_n", timings.cache_n)
+    w.field_u64("prompt_n", timings.prompt_n)
+    w.field_f64("prompt_ms", timings.prompt_ms)
+    w.field_f64("prompt_per_second", timings.prompt_per_second)
+    w.field_u64("predicted_n", timings.predicted_n)
+    w.field_f64("predicted_ms", timings.predicted_ms)
+    w.field_f64("predicted_per_second", timings.predicted_per_second)
     w.end_object()
     w.end_object()
     w.finish()
@@ -492,14 +532,46 @@ priv fn stop_reason_finish(reason: llama.core.StopReason) -> str {
     }
 }
 
+priv fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn tokens_per_second(tokens: u64, ns: u64) -> f64 {
+    if tokens == 0 || ns == 0 {
+        return 0.0
+    }
+    (tokens.to_f64() * 1_000_000_000.0) / ns.to_f64()
+}
+
+/// Rebuilds `cached_tokens` to hold the exact `kv_pos` tokens currently resident in the KV cache.
+priv fn update_cached_tokens(
+    mut cached_tokens: Vec<u32>,
+    prompt_ids: [u32],
+    gen_ids: [u32],
+    kv_pos: u64,
+) {
+    cached_tokens.clear()
+    let p_take = std.num.min(prompt_ids.len(), kv_pos)
+    for i in 0..p_take {
+        cached_tokens.push(prompt_ids[i])
+    }
+    if kv_pos > p_take {
+        let g_take = std.num.min(kv_pos - p_take, gen_ids.len())
+        for i in 0..g_take {
+            cached_tokens.push(gen_ids[i])
+        }
+    }
+}
+
 /// Handles `POST /v1/chat/completions` in buffered (`stream: false`) or token-by-token SSE
-/// (`stream: true`) mode.
+/// (`stream: true`) mode, reusing matching KV-cache prefixes across multi-turn requests.
 priv fn handle_chat_completions(
     fd: std.os.Fd,
     body: [u8],
     date: [u8],
     req_id: u64,
     mut sess: llama.core.Session,
+    mut cached_tokens: Vec<u32>,
     data: [u8],
 ) needs { llama.core.Compute, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let req = parse_chat_completion_request(body) catch {
@@ -509,29 +581,56 @@ priv fn handle_chat_completions(
         }
     }
 
+    let t_pre0 = std.sys.Clock.now()
+    let formatted = llama.core.format_chat(sess.chat_format, req.messages)
+    let prompt_ids = sess.tokenizer.encode(
+        formatted,
+        .{ add_bos: sess.tokenizer.add_bos, parse_special: true },
+    )
+    if prompt_ids.is_empty() {
+        if sess.tokenizer.bos_id is .Some(bos) {
+            prompt_ids.push(bos)
+        }
+    }
+
+    let keep = prefix_keep_len(cached_tokens, prompt_ids, sess.pos)
+
     sess.clear_constraint()
     sess.set_sampler(req.sampler)
-    sess.reset(req.sampler.seed)
+    if keep > 0 {
+        sess.rewind(keep, req.sampler.seed)
+    } else {
+        sess.reset(req.sampler.seed)
+    }
 
     if req.json_schema is .Some(schema) {
         if (try sess.set_constraint(.JsonSchema, schema)) is .Err(err) {
+            cached_tokens.clear()
             let msg = format_core_error(err)
             send_response(fd, json_response(400, format_error_json(msg, "invalid_request_error")), date, false)
             return
         }
     }
 
-    let prompt_tokens = sess.prefill_chat(data, req.messages) catch {
+    let delta = prompt_ids.view_of()[keep..prompt_ids.len()]
+    let _ = sess.prefill_tokens(data, delta) catch {
         err => {
+            cached_tokens.clear()
             let msg = format_core_error(err)
             send_response(fd, json_response(400, format_error_json(msg, "invalid_request_error")), date, false)
             return
         }
     }
+
+    let prompt_ns = std.sys.Clock.now() - t_pre0
+    let eval_prompt_tokens = prompt_ids.len() - keep
+    let total_prompt_tokens = prompt_ids.len()
 
     let cmpl_id = "chatcmpl-$req_id"
     let created = wall_epoch_secs()
     let model_name = sess.config.name.clone()
+    let gen_ids: Vec<u32> = []
+    let t_dec0 = std.sys.Clock.now()
 
     if !req.stream {
         let out = std.bytes.Bytes.with_capacity(256)
@@ -540,14 +639,16 @@ priv fn handle_chat_completions(
         for _ in 0..req.max_tokens {
             let step = sess.step(data) catch {
                 err => {
+                    cached_tokens.clear()
                     let msg = format_core_error(err)
                     send_response(fd, json_response(500, format_error_json(msg, "server_error")), date, false)
                     return
                 }
             }
             match step {
-                .Token { text, .. } => {
+                .Token { id, text } => {
                     completion_tokens += 1
+                    gen_ids.push(id)
                     out.push_str(text)
                 }
                 .Done { reason, trailing } => {
@@ -557,9 +658,20 @@ priv fn handle_chat_completions(
                 }
             }
         }
+        let decode_ns = std.sys.Clock.now() - t_dec0
         let trailing = sess.decoder.flush()
         if !trailing.is_empty() {
             out.push_str(trailing)
+        }
+        update_cached_tokens(mut cached_tokens, prompt_ids, gen_ids, sess.pos)
+        let timings = CompletionTimings {
+            cache_n: keep,
+            prompt_n: eval_prompt_tokens,
+            prompt_ms: ns_to_ms(prompt_ns),
+            prompt_per_second: tokens_per_second(eval_prompt_tokens, prompt_ns),
+            predicted_n: completion_tokens,
+            predicted_ms: ns_to_ms(decode_ns),
+            predicted_per_second: tokens_per_second(completion_tokens, decode_ns),
         }
         let content = std.text.from_utf8_lossy(out.view_of())
         let payload = format_completion_json(
@@ -568,8 +680,9 @@ priv fn handle_chat_completions(
             model_name,
             content,
             finish_reason,
-            prompt_tokens,
+            total_prompt_tokens,
             completion_tokens,
+            timings,
         )
         send_response(fd, json_response(200, move payload), date, false)
         return
@@ -585,6 +698,7 @@ priv fn handle_chat_completions(
     defer sw.finish()
 
     if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+        cached_tokens.clear()
         return
     }
 
@@ -592,17 +706,20 @@ priv fn handle_chat_completions(
     for _ in 0..req.max_tokens {
         let step = sess.step(data) catch {
             err => {
+                cached_tokens.clear()
                 std.sys.Stdio.eprintln("serve stream error: ${format_core_error(err)}")
                 return
             }
         }
         match step {
-            .Token { text, .. } => {
+            .Token { id, text } => {
+                gen_ids.push(id)
                 if !text.is_empty() {
                     let chunk = format_sse_chunk_json(cmpl_id, created, model_name, .Some(text), .None)
                     tx.clear()
                     sw.send(mut tx, chunk)
                     if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+                        cached_tokens.clear()
                         return
                     }
                 }
@@ -613,6 +730,7 @@ priv fn handle_chat_completions(
                     tx.clear()
                     sw.send(mut tx, chunk)
                     if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+                        cached_tokens.clear()
                         return
                     }
                 }
@@ -628,6 +746,7 @@ priv fn handle_chat_completions(
         tx.clear()
         sw.send(mut tx, chunk)
         if (try std.sys.Net.send(fd, tx.view_of())) is .Err(_) {
+            cached_tokens.clear()
             return
         }
     }
@@ -637,8 +756,11 @@ priv fn handle_chat_completions(
     sw.send(mut tx, final_chunk)
     sw.send(mut tx, "[DONE]")
     if (try std.sys.Net.send(fd, tx.view_of())) is .Err(err) {
+        cached_tokens.clear()
         std.sys.Stdio.eprintln("serve stream final write error: $err")
+        return
     }
+    update_cached_tokens(mut cached_tokens, prompt_ids, gen_ids, sess.pos)
 }
 
 /// Dispatches a single accepted client socket.
@@ -647,6 +769,7 @@ priv fn handle_connection(
     mut req_counter: u64,
     mut date_cache: http.DateCache,
     mut sess: llama.core.Session,
+    mut cached_tokens: Vec<u32>,
     data: [u8],
 ) needs { llama.core.Compute, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let date = date_cache.header(std.sys.Clock.wall())
@@ -690,7 +813,7 @@ priv fn handle_connection(
     if req.path == "/v1/chat/completions" {
         if req.method is .Post {
             req_counter += 1
-            handle_chat_completions(fd, req.body.view_of(), date, req_counter, mut sess, data)
+            handle_chat_completions(fd, req.body.view_of(), date, req_counter, mut sess, mut cached_tokens, data)
         } else {
             let resp = with_cors(http.Response.wrong_method("POST, OPTIONS"))
             send_response(fd, move resp, date, false)
@@ -731,6 +854,7 @@ priv fn serve_loop(
     let events: Vec<std.sys.PollEvent> = []
     let date_cache = http.DateCache.new()
     let req_counter: u64 = 0
+    let cached_tokens: Vec<u32> = []
 
     loop {
         if (try std.sys.Signals.try_recv(signals)) is .Ok(.Some(_)) {
@@ -767,7 +891,7 @@ priv fn serve_loop(
                     std.sys.Stdio.eprintln("serve socket error: $err")
                     continue
                 }
-                handle_connection(peer, mut req_counter, mut date_cache, mut sess, data)
+                handle_connection(peer, mut req_counter, mut date_cache, mut sess, mut cached_tokens, data)
             }
         }
     }
@@ -795,7 +919,7 @@ pub fn run_serve(options: ServeOptions)
     defer std.sys.Net.close_quiet(move listener)
     let bound_port = std.sys.Net.local_port(listener)?
 
-    let mode = if options.serial { "serial" } else { "parallel" }
+    let mode = compute_mode_label(options.serial, options.threads)
     std.sys.Stdio.eprintln(
         "llama.blood serve listening on http://${options.host}:$bound_port (model=${sess.config.name}, ctx=${sess.config.max_seq_len}, compute=$mode, loaded in ${fmt_ms(load_ns)} ms)"
     )

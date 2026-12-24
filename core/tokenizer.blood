@@ -254,7 +254,8 @@ pub fn Tokenizer.from_gguf(data: [u8]) -> Tokenizer fails { Error } {
     let eos_id = checked_token_id(raw_eos, n_vocab)
     let eot_id = checked_token_id(raw_eot, n_vocab)
     let default_spm = kind == .Spm
-    let add_bos = add_bos_opt ?? default_spm
+    let default_add_bos = default_spm || (bos_id.is_some() && (pre_kind == "llama-bpe" || pre_kind == "llama3"))
+    let add_bos = add_bos_opt ?? default_add_bos
     let add_space_prefix = add_space_opt ?? default_spm
 
     let stop_set: Set<u32> = Set.new()

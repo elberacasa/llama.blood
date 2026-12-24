@@ -2,12 +2,16 @@
 // Zero host imports, zero unsafe, zero framework dependencies.
 
 const CACHE_NAME = 'llama-blood-models-v1';
-const FALLBACK_GZIP_BYTES = 111361;
+const FALLBACK_GZIP_BYTES = 141192;
 const OUT_BUF_CAP = 8192;
+const STREAM_SCRATCH_BYTES = 2 * 1024 * 1024;
+const FILE_SLICE_BYTES = 4 * 1024 * 1024;
 
 const PRESET_URLS = [
   'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf',
   'https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf',
+  'https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf',
+  'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf',
 ];
 
 const encoder = new TextEncoder();
@@ -152,77 +156,179 @@ function unloadCurrentModel() {
   activeConstraint = { kind: 0, spec: '' };
 }
 
-function loadGgufBuffer(bytes, maxSeq, seed, label, fromCache) {
-  unloadCurrentModel();
-  self.postMessage({
-    type: 'load_progress',
-    phase: 'init',
-    loaded: bytes.byteLength,
-    total: bytes.byteLength,
-    label,
-  });
-
-  const t0 = performance.now();
-  const seqCap = Math.max(64, Math.min(8192, Number(maxSeq) || 2048));
-  const seed64 = toSeedU64(seed);
-
-  const newHandle = withBytes(bytes, (ptr, len) =>
-    BigInt.asUintN(64, ex.ll_load(ptr, len, seqCap, seed64))
-  );
-  if (newHandle === 0n) {
-    throw new Error(
-      'Failed to load GGUF model. Supported architectures: Llama 2/3, Qwen2/2.5, SmolLM2, Mistral; quantizations: F32, F16, BF16, Q4_0, Q8_0, Q4_K, Q6_K.'
-    );
+function appendBytesChunked(bufH, bytes, scratchPtr, scratchCap) {
+  let off = 0;
+  while (off < bytes.byteLength) {
+    const n = Math.min(scratchCap, bytes.byteLength - off);
+    const slice =
+      off === 0 && n === bytes.byteLength
+        ? bytes
+        : bytes.subarray(off, off + n);
+    // Re-wrap ex.memory.buffer every chunk because ll_buf_append may grow linear memory.
+    new Uint8Array(ex.memory.buffer, scratchPtr, n).set(slice);
+    const rc = ex.ll_buf_append(bufH, scratchPtr, n);
+    if (rc !== 0) {
+      throw new Error(`WASM buffer append failed (error code ${rc})`);
+    }
+    off += n;
   }
-  handle = newHandle;
-  loadedLabel = label;
+}
 
-  const infoLen = ex.ll_model_info(handle, outPtr, OUT_BUF_CAP);
-  if (infoLen <= 0) {
-    unloadCurrentModel();
-    throw new Error(`ll_model_info returned error code ${infoLen}`);
+async function streamReaderIntoWasmBuf(reader, totalBytes, phase, label, onChunk) {
+  const initialCap = totalBytes > 0 && totalBytes <= 0xffffffff ? totalBytes >>> 0 : 0;
+  let bufH = BigInt.asUintN(64, ex.ll_buf_new(initialCap));
+  if (bufH === 0n) {
+    throw new Error(`WASM out of memory reserving ${totalBytes.toLocaleString()} bytes`);
   }
-  modelInfo = JSON.parse(readUtf8(outPtr, infoLen));
-  const loadMs = performance.now() - t0;
 
-  self.postMessage({
-    type: 'model_loaded',
-    label,
-    fromCache,
-    sizeBytes: bytes.byteLength,
-    loadMs,
-    info: modelInfo,
-    pos: ex.ll_pos(handle),
-  });
+  let scratchPtr = 0;
+  let loaded = 0;
+  const tStart = performance.now();
+  let lastEmit = tStart;
+
+  try {
+    scratchPtr = wasmAlloc(STREAM_SCRATCH_BYTES, 16);
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        appendBytesChunked(bufH, value, scratchPtr, STREAM_SCRATCH_BYTES);
+        loaded += value.byteLength;
+        if (onChunk) onChunk(value, loaded);
+        const now = performance.now();
+        if (now - lastEmit >= 50) {
+          const elapsedSec = Math.max(0.001, (now - tStart) / 1000);
+          self.postMessage({
+            type: 'load_progress',
+            phase,
+            loaded,
+            total: totalBytes,
+            speedBps: loaded / elapsedSec,
+            label,
+          });
+          lastEmit = now;
+        }
+      }
+    }
+    const elapsedSec = Math.max(0.001, (performance.now() - tStart) / 1000);
+    self.postMessage({
+      type: 'load_progress',
+      phase,
+      loaded,
+      total: totalBytes || loaded,
+      speedBps: loaded / elapsedSec,
+      label,
+    });
+    const outHandle = bufH;
+    bufH = 0n;
+    return { bufH: outHandle, sizeBytes: loaded };
+  } catch (err) {
+    if (bufH !== 0n) {
+      ex.ll_buf_free(bufH);
+      bufH = 0n;
+    }
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore cancel errors on already-aborted streams
+    }
+    throw err;
+  } finally {
+    wasmFree(scratchPtr, STREAM_SCRATCH_BYTES);
+  }
+}
+
+function finalizeWasmBuf(bufH, sizeBytes, maxSeq, seed, label, fromCache) {
+  let stagedH = bufH;
+  try {
+    self.postMessage({
+      type: 'load_progress',
+      phase: 'init',
+      loaded: sizeBytes,
+      total: sizeBytes,
+      label,
+    });
+
+    const t0 = performance.now();
+    const seqCap = Math.max(64, Math.min(8192, Number(maxSeq) || 2048));
+    const seed64 = toSeedU64(seed);
+
+    const consumedH = stagedH;
+    stagedH = 0n;
+    const newHandle = BigInt.asUintN(64, ex.ll_load_buf(consumedH, seqCap, seed64));
+    if (newHandle === 0n) {
+      throw new Error(
+        'Failed to load GGUF model. Supported architectures: Llama 2/3, Qwen2/2.5, Qwen3, SmolLM2, Mistral; quantizations: F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K.'
+      );
+    }
+    handle = newHandle;
+    loadedLabel = label;
+
+    const infoLen = ex.ll_model_info(handle, outPtr, OUT_BUF_CAP);
+    if (infoLen <= 0) {
+      unloadCurrentModel();
+      throw new Error(`ll_model_info returned error code ${infoLen}`);
+    }
+    modelInfo = JSON.parse(readUtf8(outPtr, infoLen));
+    const loadMs = performance.now() - t0;
+
+    self.postMessage({
+      type: 'model_loaded',
+      label,
+      fromCache,
+      sizeBytes,
+      loadMs,
+      info: modelInfo,
+      pos: ex.ll_pos(handle),
+    });
+  } catch (err) {
+    if (stagedH !== 0n) {
+      ex.ll_buf_free(stagedH);
+      stagedH = 0n;
+    }
+    throw err;
+  }
 }
 
 async function handleLoadUrl(msg) {
   const { url, label, maxSeq, seed } = msg;
-  let bytes = null;
+  let cache = null;
+  let staged = null;
   let fromCache = false;
+  let cachePutPromise = null;
 
   if (typeof caches !== 'undefined') {
     try {
-      const cache = await caches.open(CACHE_NAME);
+      cache = await caches.open(CACHE_NAME);
       const cached = await cache.match(url);
-      if (cached) {
+      if (cached && cached.body) {
+        const cachedTotal = Number(cached.headers.get('Content-Length')) || 0;
+        if (handle !== 0n) {
+          unloadCurrentModel();
+          self.postMessage({ type: 'unloaded' });
+        }
         self.postMessage({
           type: 'load_progress',
           phase: 'cache',
           loaded: 0,
-          total: Number(cached.headers.get('Content-Length')) || 0,
+          total: cachedTotal,
           label,
         });
-        const ab = await cached.arrayBuffer();
-        bytes = new Uint8Array(ab);
+        staged = await streamReaderIntoWasmBuf(
+          cached.body.getReader(),
+          cachedTotal,
+          'cache',
+          label
+        );
         fromCache = true;
       }
     } catch {
       // Fall through to network download
+      staged = null;
     }
   }
 
-  if (!bytes) {
+  if (!staged) {
     if (downloadAbort) downloadAbort.abort();
     downloadAbort = new AbortController();
     const { signal } = downloadAbort;
@@ -240,23 +346,91 @@ async function handleLoadUrl(msg) {
     if (!resp.ok) throw new Error(`Download failed (HTTP ${resp.status})`);
 
     const total = Number(resp.headers.get('Content-Length')) || 0;
-    const reader = resp.body.getReader();
-    const chunks = [];
-    let loaded = 0;
-    const tStart = performance.now();
-    let lastEmit = tStart;
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      loaded += value.byteLength;
+    // Tee response straight into Browser Cache API before reading, avoiding 2x JS heap copy.
+    if (cache) {
+      try {
+        const respClone = resp.clone();
+        cachePutPromise = cache.put(url, respClone).catch(() => {
+          // Ignore quota / private browsing / aborted cache errors
+        });
+      } catch {
+        cachePutPromise = null;
+      }
+    }
+
+    if (handle !== 0n) {
+      unloadCurrentModel();
+      self.postMessage({ type: 'unloaded' });
+    }
+
+    if (!resp.body) {
+      throw new Error('Streaming response body is unavailable in this browser.');
+    }
+
+    try {
+      staged = await streamReaderIntoWasmBuf(
+        resp.body.getReader(),
+        total,
+        'download',
+        label
+      );
+    } finally {
+      downloadAbort = null;
+    }
+  }
+
+  finalizeWasmBuf(staged.bufH, staged.sizeBytes, maxSeq, seed, label, fromCache);
+  if (cachePutPromise) {
+    await cachePutPromise;
+  }
+  const cachedUrls = await listCachedUrls();
+  self.postMessage({ type: 'cache_updated', cachedUrls });
+}
+
+async function handleLoadFile(msg) {
+  const { file, maxSeq, seed } = msg;
+  const total = file.size || 0;
+  const label = file.name;
+
+  if (handle !== 0n) {
+    unloadCurrentModel();
+    self.postMessage({ type: 'unloaded' });
+  }
+
+  self.postMessage({
+    type: 'load_progress',
+    phase: 'read',
+    loaded: 0,
+    total,
+    label,
+  });
+
+  const initialCap = total > 0 && total <= 0xffffffff ? total >>> 0 : 0;
+  let bufH = BigInt.asUintN(64, ex.ll_buf_new(initialCap));
+  if (bufH === 0n) {
+    throw new Error(`WASM out of memory reserving ${total.toLocaleString()} bytes`);
+  }
+
+  let scratchPtr = 0;
+  let loaded = 0;
+  const tStart = performance.now();
+  let lastEmit = tStart;
+
+  try {
+    scratchPtr = wasmAlloc(STREAM_SCRATCH_BYTES, 16);
+    for (let offset = 0; offset < total; offset += FILE_SLICE_BYTES) {
+      const end = Math.min(total, offset + FILE_SLICE_BYTES);
+      const ab = await file.slice(offset, end).arrayBuffer();
+      const chunk = new Uint8Array(ab);
+      appendBytesChunked(bufH, chunk, scratchPtr, STREAM_SCRATCH_BYTES);
+      loaded += chunk.byteLength;
       const now = performance.now();
-      if (now - lastEmit >= 50) {
+      if (now - lastEmit >= 50 || loaded === total) {
         const elapsedSec = Math.max(0.001, (now - tStart) / 1000);
         self.postMessage({
           type: 'load_progress',
-          phase: 'download',
+          phase: 'read',
           loaded,
           total,
           speedBps: loaded / elapsedSec,
@@ -265,50 +439,17 @@ async function handleLoadUrl(msg) {
         lastEmit = now;
       }
     }
-    downloadAbort = null;
-
-    bytes = new Uint8Array(loaded);
-    let offset = 0;
-    for (const c of chunks) {
-      bytes.set(c, offset);
-      offset += c.byteLength;
+  } catch (err) {
+    if (bufH !== 0n) {
+      ex.ll_buf_free(bufH);
+      bufH = 0n;
     }
-
-    // Persist in Cache API for instant reload on subsequent visits
-    if (typeof caches !== 'undefined') {
-      try {
-        const cache = await caches.open(CACHE_NAME);
-        await cache.put(
-          url,
-          new Response(bytes, {
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Content-Length': String(bytes.byteLength),
-            },
-          })
-        );
-      } catch {
-        // Ignore quota / private browsing cache errors
-      }
-    }
+    throw err;
+  } finally {
+    wasmFree(scratchPtr, STREAM_SCRATCH_BYTES);
   }
 
-  loadGgufBuffer(bytes, maxSeq, seed, label, fromCache);
-  const cachedUrls = await listCachedUrls();
-  self.postMessage({ type: 'cache_updated', cachedUrls });
-}
-
-async function handleLoadFile(msg) {
-  const { file, maxSeq, seed } = msg;
-  self.postMessage({
-    type: 'load_progress',
-    phase: 'read',
-    loaded: 0,
-    total: file.size || 0,
-    label: file.name,
-  });
-  const ab = await file.arrayBuffer();
-  loadGgufBuffer(new Uint8Array(ab), maxSeq, seed, file.name, false);
+  finalizeWasmBuf(bufH, loaded, maxSeq, seed, label, false);
 }
 
 // ── Sampler & Constraint Controls ────────────────────────────────────────────────────────────

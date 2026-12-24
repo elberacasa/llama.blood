@@ -35,6 +35,28 @@ priv struct WasmSession {
     pending_stop: Option<llama.core.StopReason>,
 }
 
+/// Staging byte buffer for zero-copy streaming GGUF loading stored in Blood's `std.hot` box table.
+priv struct WasmGgufBuf {
+    bytes: Vec<u8>,
+}
+
+/// Moves an owned GGUF byte vector directly into a [[WasmSession]] without copying weights.
+priv fn load_session_from_vec(move gguf_data: Vec<u8>, max_seq: u32, seed: u64) -> u64 {
+    let scfg = llama.core.SamplerConfig { seed, ..llama.core.SamplerConfig {} }
+    let .Ok(session) = try llama.core.Session.from_gguf(gguf_data, max_seq.to_u64(), scfg) else {
+        return 0u64
+    }
+    let ws = WasmSession {
+        gguf_data,
+        session,
+        pending_stop: .None,
+    }
+    match std.hot.try_box_new<WasmSession>(move ws) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
 /// Maps a [[llama.core.StopReason]] to its negative C-ABI stop code (`-1`, `-2`, `-3`).
 @inline
 priv fn stop_code(reason: llama.core.StopReason) -> i32 {
@@ -60,6 +82,7 @@ priv fn arch_label(arch: llama.core.Arch) -> str {
     match arch {
         .Llama => "llama",
         .Qwen2 => "qwen2",
+        .Qwen3 => "qwen3",
     }
 }
 
@@ -92,19 +115,43 @@ pub fn ll_abi_version() -> u32 {
 @export("ll_load")
 pub fn ll_load(gguf_bytes: [u8], max_seq: u32, seed: u64) -> u64 {
     let gguf_data = gguf_bytes.to_vec()
-    let scfg = llama.core.SamplerConfig { seed, ..llama.core.SamplerConfig {} }
-    let .Ok(session) = try llama.core.Session.from_gguf(gguf_data, max_seq.to_u64(), scfg) else {
-        return 0u64
+    load_session_from_vec(move gguf_data, max_seq, seed)
+}
+
+/// Allocates a streaming GGUF staging buffer with initial byte capacity `cap`, returning a handle or `0`.
+@export("ll_buf_new")
+pub fn ll_buf_new(cap: u32) -> u64 {
+    let buf = WasmGgufBuf {
+        bytes: Vec.with_capacity<u8>(cap.to_u64()),
     }
-    let ws = WasmSession {
-        gguf_data,
-        session,
-        pending_stop: .None,
-    }
-    match std.hot.try_box_new<WasmSession>(move ws) {
+    match std.hot.try_box_new<WasmGgufBuf>(move buf) {
         .Ok(h) => h,
         .Err(_) => 0u64,
     }
+}
+
+/// Appends `chunk` bytes into a streaming GGUF staging buffer, returning `0` or [[ERR_HANDLE]].
+@export("ll_buf_append")
+pub fn ll_buf_append(buf_h: u64, chunk: [u8]) -> i32 {
+    let .Some(buf) = std.hot.try_box_take<WasmGgufBuf>(buf_h) else { return ERR_HANDLE }
+    defer { let _ = std.hot.try_box_put<WasmGgufBuf>(buf_h, move buf) }
+    buf.bytes.push_bytes(chunk)
+    0i32
+}
+
+/// Consumes a staged GGUF buffer and loads a session without copying weights, returning `0` on failure.
+@export("ll_load_buf")
+pub fn ll_load_buf(buf_h: u64, max_seq: u32, seed: u64) -> u64 {
+    let .Some(WasmGgufBuf { bytes }) = std.hot.try_box_into_inner<WasmGgufBuf>(buf_h) else {
+        return 0u64
+    }
+    load_session_from_vec(move bytes, max_seq, seed)
+}
+
+/// Drops an unconsumed streaming GGUF staging buffer (no-op if `buf_h` is invalid).
+@export("ll_buf_free")
+pub fn ll_buf_free(buf_h: u64) {
+    let _ = std.hot.try_box_into_inner<WasmGgufBuf>(buf_h)
 }
 
 /// Releases the owned GGUF weights, KV cache, and hot-box slot for `handle` (no-op if invalid).
@@ -270,6 +317,12 @@ pub fn root(flag: u32) -> u32 {
         let one: [u8; 1] = [0u8]
         let out: [u8; 1] = [0u8]
         let _ = ll_abi_version()
+        let b = ll_buf_new(0u32)
+        let _ = ll_buf_append(b, one)
+        let h2 = ll_load_buf(b, 0u32, 0u64)
+        ll_free(h2)
+        let b2 = ll_buf_new(0u32)
+        ll_buf_free(b2)
         let h = ll_load(one, 0u32, 0u64)
         let _ = ll_model_info(h, mut out)
         let _ = ll_set_sampler(h, 0.7f32, 40u32, 0.9f32, 0.05f32, 1.1f32, 0u64)

@@ -52,6 +52,7 @@ pub struct RunOptions {
     pub ctx: u64 = DEFAULT_CTX,
     pub constraint: Option<ConstraintArg> = .None,
     pub serial: bool = false,
+    pub threads: u64 = 0,
     pub stats: bool = false,
 }
 
@@ -64,6 +65,7 @@ pub struct ChatOptions {
     pub sampler: llama.core.SamplerConfig = llama.core.SamplerConfig {},
     pub ctx: u64 = DEFAULT_CTX,
     pub serial: bool = false,
+    pub threads: u64 = 0,
     pub stats: bool = false,
 }
 
@@ -75,6 +77,7 @@ pub struct BenchOptions {
     pub gen_len: u64 = DEFAULT_BENCH_GEN_LEN,
     pub ctx: u64 = DEFAULT_CTX,
     pub serial: bool = false,
+    pub threads: u64 = 0,
 }
 
 /// Parsed options for `llama.blood serve`.
@@ -85,6 +88,7 @@ pub struct ServeOptions {
     pub port: u16 = DEFAULT_SERVE_PORT,
     pub ctx: u64 = DEFAULT_CTX,
     pub serial: bool = false,
+    pub threads: u64 = 0,
 }
 
 /// Top-level parsed CLI command.
@@ -138,6 +142,21 @@ priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { Error } {
     std.num.parse_u64(raw) catch {
         _ => fail Error { message: "invalid integer for $flag: '$raw'" }
     }
+}
+
+/// Parses `-t` / `--threads <u64>`, requiring `>= 1` when explicitly specified.
+priv fn parse_threads_flag(
+    args: [str],
+    mut idx: u64,
+    flag: str,
+    move inline_val: Option<str>,
+) -> u64 fails { Error } {
+    let raw = next_flag_value(args, mut idx, flag, move inline_val)?
+    let threads = parse_u64_flag(flag, raw)?
+    if threads == 0 {
+        fail Error { message: "--threads must be >= 1" }
+    }
+    threads
 }
 
 /// Parses a `u16` flag value with a descriptive error.
@@ -303,6 +322,8 @@ priv fn parse_run(args: [str]) -> Command fails { Error } {
         } else if flag == "--serial" {
             reject_bool_value(flag, inline_val)?
             opts.serial = true
+        } else if flag == "-t" || flag == "--threads" {
+            opts.threads = parse_threads_flag(args, mut i, flag, move inline_val)?
         } else if flag == "--stats" {
             reject_bool_value(flag, inline_val)?
             opts.stats = true
@@ -356,6 +377,8 @@ priv fn parse_chat(args: [str]) -> Command fails { Error } {
         } else if flag == "--serial" {
             reject_bool_value(flag, inline_val)?
             opts.serial = true
+        } else if flag == "-t" || flag == "--threads" {
+            opts.threads = parse_threads_flag(args, mut i, flag, move inline_val)?
         } else if flag == "--stats" {
             reject_bool_value(flag, inline_val)?
             opts.stats = true
@@ -403,6 +426,8 @@ priv fn parse_bench(args: [str]) -> Command fails { Error } {
         } else if flag == "--serial" {
             reject_bool_value(flag, inline_val)?
             opts.serial = true
+        } else if flag == "-t" || flag == "--threads" {
+            opts.threads = parse_threads_flag(args, mut i, flag, move inline_val)?
         } else if arg.starts_with("-") {
             fail Error { message: "unknown flag for bench: '$arg'" }
         } else if model is .None {
@@ -449,6 +474,8 @@ priv fn parse_serve(args: [str]) -> Command fails { Error } {
         } else if flag == "--serial" {
             reject_bool_value(flag, inline_val)?
             opts.serial = true
+        } else if flag == "-t" || flag == "--threads" {
+            opts.threads = parse_threads_flag(args, mut i, flag, move inline_val)?
         } else if arg.starts_with("-") {
             fail Error { message: "unknown flag for serve: '$arg'" }
         } else if model is .None {
@@ -515,13 +542,13 @@ pub fn help_text(topic: Option<str>) -> str {
         .Some(t) if t == "inspect" =>
             "Usage: llama.blood inspect <model.gguf>\n\nInspects a GGUF model via zero-copy mmap and prints its architecture, tokenizer, chat format, and quantization breakdown.\n",
         .Some(t) if t == "run" =>
-            "Usage: llama.blood run <model.gguf> (-p <prompt> | --stdin) [options]\n\nOptions:\n  -p, --prompt <text>       Prompt text (mutually exclusive with --stdin)\n      --stdin               Read prompt text from stdin\n      --system <text>       Optional system prompt (enables chat template)\n      --chat                Wrap prompt with auto-detected chat template\n  -n, --max-tokens <u64>    Max tokens to generate (default: 256)\n      --temp <f32>          Sampling temperature, 0 = greedy (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --json-schema <json>  Constrain output to a JSON Schema\n      --regex <pattern>     Constrain output to a regular expression\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n      --serial              Run single-core Compute.Serial (default: multi-core)\n      --stats               Print timing and decode heap-allocation telemetry to stderr\n",
+            "Usage: llama.blood run <model.gguf> (-p <prompt> | --stdin) [options]\n\nOptions:\n  -p, --prompt <text>       Prompt text (mutually exclusive with --stdin)\n      --stdin               Read prompt text from stdin\n      --system <text>       Optional system prompt (enables chat template)\n      --chat                Wrap prompt with auto-detected chat template\n  -n, --max-tokens <u64>    Max tokens to generate (default: 256)\n      --temp <f32>          Sampling temperature, 0 = greedy (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --json-schema <json>  Constrain output to a JSON Schema\n      --regex <pattern>     Constrain output to a regular expression\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial (default: multi-core)\n      --stats               Print timing and decode heap-allocation telemetry to stderr\n",
         .Some(t) if t == "chat" =>
-            "Usage: llama.blood chat <model.gguf> [options]\n\nInteractive multi-turn streaming chat preserving the KV cache across turns.\nCommands: /reset clears the session, /exit or EOF quits.\n\nOptions:\n      --system <text>       Optional system prompt\n  -n, --max-tokens <u64>    Max tokens per turn (default: 256)\n      --temp <f32>          Sampling temperature (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n      --serial              Run single-core Compute.Serial\n      --stats               Print per-turn telemetry to stderr\n",
+            "Usage: llama.blood chat <model.gguf> [options]\n\nInteractive multi-turn streaming chat preserving the KV cache across turns.\nCommands: /reset clears the session, /exit or EOF quits.\n\nOptions:\n      --system <text>       Optional system prompt\n  -n, --max-tokens <u64>    Max tokens per turn (default: 256)\n      --temp <f32>          Sampling temperature (default: 0.7)\n      --top-k <u64>         Top-k cutoff (default: 40)\n      --top-p <f32>         Nucleus sampling threshold (default: 0.9)\n      --min-p <f32>         Minimum probability ratio (default: 0.05)\n      --repeat-penalty <f>  Repetition penalty (default: 1.1)\n      --seed <u64>          Deterministic PRNG seed (default: 42)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --greedy              Shorthand for --temp 0 --top-k 1 --repeat-penalty 1.0\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial\n      --stats               Print per-turn telemetry to stderr\n",
         .Some(t) if t == "bench" =>
-            "Usage: llama.blood bench <model.gguf> [options]\n\nBenchmarks prefill tok/s, decode tok/s, and decode heap allocations.\n\nOptions:\n      --prompt-len <u64>    Tokens to prefill (default: 64)\n      --gen-len <u64>       Tokens to decode (default: 64)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --serial              Run single-core Compute.Serial (verifies 0 decode allocs)\n",
+            "Usage: llama.blood bench <model.gguf> [options]\n\nBenchmarks prefill tok/s, decode tok/s, and decode heap allocations.\n\nOptions:\n      --prompt-len <u64>    Tokens to prefill (default: 64)\n      --gen-len <u64>       Tokens to decode (default: 64)\n      --ctx <u64>           Maximum context length (default: 2048)\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial\n",
         .Some(t) if t == "serve" =>
-            "Usage: llama.blood serve <model.gguf> [options]\n\nStarts an OpenAI-compatible HTTP/1.1 + SSE inference server.\nEndpoints: GET /health, GET /v1/models, POST /v1/chat/completions\n\nOptions:\n      --host <ip>           Bind address (default: 127.0.0.1)\n      --port <u16>          Bind port (default: 8080)\n      --ctx <u64>           Maximum context length (default: 2048)\n      --serial              Run single-core Compute.Serial\n",
+            "Usage: llama.blood serve <model.gguf> [options]\n\nStarts an OpenAI-compatible HTTP/1.1 + SSE inference server.\nEndpoints: GET /health, GET /v1/models, POST /v1/chat/completions\n\nOptions:\n      --host <ip>           Bind address (default: 127.0.0.1)\n      --port <u16>          Bind port (default: 8080)\n      --ctx <u64>           Maximum context length (default: 2048)\n  -t, --threads <u64>       Max worker threads (default: auto, 1 = serial)\n      --serial              Run single-core Compute.Serial\n",
         _ =>
             "llama.blood ${llama.core.VERSION} — zero-unsafe, zero-allocation-decode GGUF LLM engine\n\nUsage:\n  llama.blood <command> [arguments]\n\nCommands:\n  inspect <model.gguf>                   Inspect GGUF architecture, tokenizer, and quants\n  run     <model.gguf> -p <prompt>       Stream a single completion to stdout\n  chat    <model.gguf>                   Interactive multi-turn streaming chat\n  bench   <model.gguf>                   Benchmark prefill, decode, and heap allocations\n  serve   <model.gguf>                   OpenAI-compatible HTTP/1.1 + SSE server\n\nGlobal options:\n  -h, --help                             Show help (or '<command> --help')\n  -V, --version                          Show version\n",
     }
@@ -547,6 +574,7 @@ priv fn arch_label(a: llama.core.Arch) -> str {
     match a {
         .Llama => "llama",
         .Qwen2 => "qwen2",
+        .Qwen3 => "qwen3",
     }
 }
 
@@ -585,6 +613,17 @@ priv fn ggml_type_label(tag: u32) -> str {
         .Some(.Q5_K) => "Q5_K",
         .Some(.Q6_K) => "Q6_K",
         .None => "type($tag)",
+    }
+}
+
+/// Formats the active compute mode (`serial`, `parallel (N threads)`, or `parallel`).
+pub fn compute_mode_label(serial: bool, threads: u64) -> str {
+    if serial || threads == 1 {
+        "serial"
+    } else if threads > 1 {
+        "parallel ($threads threads)"
+    } else {
+        "parallel"
     }
 }
 
@@ -777,7 +816,7 @@ priv fn execute_run(
         std.sys.Stdio.write_out("\n")?
     }
     if opts.stats {
-        let mode = if opts.serial { "serial" } else { "parallel" }
+        let mode = compute_mode_label(opts.serial, opts.threads)
         std.sys.Stdio.eprintln(
             "[stats] load=${fmt_ms(load_ns)} ms | prefill=$prompt_toks tok (${fmt_tok_s(prompt_toks, prefill_ns)} tok/s) | decode=$gen_toks tok (${fmt_tok_s(gen_toks, dec_ns)} tok/s) | decode_allocs=$dec_allocs ($mode)"
         )
@@ -1040,8 +1079,8 @@ priv fn execute_bench(
     let decode_allocs = std.perf.heap_allocs() - allocs_before
     let dec_ns = std.sys.Clock.now() - t_dec0
 
-    let mode = if opts.serial { "serial" } else { "parallel" }
-    let alloc_note = if opts.serial && decode_allocs == 0 {
+    let mode = compute_mode_label(opts.serial, opts.threads)
+    let alloc_note = if decode_allocs == 0 {
         "0 (zero-alloc verified)"
     } else {
         "$decode_allocs"
@@ -1094,29 +1133,37 @@ pub fn main() -> u8
             .Version => std.sys.Stdio.write_out(version_text())?,
             .Inspect(opts) => run_inspect(opts)?,
             .Run(opts) => {
-                if opts.serial {
+                if opts.serial || opts.threads == 1 {
                     provide { llama.core.Compute.Serial } { run_generate(opts)? }
+                } else if opts.threads > 1 {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.ParallelBounded(opts.threads) } { run_generate(opts)? }
                 } else {
                     provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_generate(opts)? }
                 }
             }
             .Chat(opts) => {
-                if opts.serial {
+                if opts.serial || opts.threads == 1 {
                     provide { llama.core.Compute.Serial } { run_chat(opts)? }
+                } else if opts.threads > 1 {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.ParallelBounded(opts.threads) } { run_chat(opts)? }
                 } else {
                     provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_chat(opts)? }
                 }
             }
             .Bench(opts) => {
-                if opts.serial {
+                if opts.serial || opts.threads == 1 {
                     provide { llama.core.Compute.Serial } { run_bench(opts)? }
+                } else if opts.threads > 1 {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.ParallelBounded(opts.threads) } { run_bench(opts)? }
                 } else {
                     provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_bench(opts)? }
                 }
             }
             .Serve(opts) => {
-                if opts.serial {
+                if opts.serial || opts.threads == 1 {
                     provide { llama.core.Compute.Serial } { run_serve(opts)? }
+                } else if opts.threads > 1 {
+                    provide { std.tasks.PoolTasks, llama.core.Compute.ParallelBounded(opts.threads) } { run_serve(opts)? }
                 } else {
                     provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } { run_serve(opts)? }
                 }

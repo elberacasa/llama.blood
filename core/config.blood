@@ -55,6 +55,8 @@ pub fn ModelConfig.from_gguf(data: [u8], max_seq_cap: u64) -> ModelConfig fails 
         (.Llama, .Norm)
     } else if arch_str == "qwen2" {
         (.Qwen2, .NeoX)
+    } else if arch_str == "qwen3" {
+        (.Qwen3, .NeoX)
     } else {
         fail .UnsupportedArch { arch: move arch_str }
     }

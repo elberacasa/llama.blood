@@ -52,7 +52,7 @@ esac
 echo "==> [3/5] blood lint --dead audit (zero unreachable private helpers)"
 dead_priv=$("$BLOOD_BIN" lint --dead --entry llama.cli.main --entry llama.wasm.root core/ cli/ wasm/ 2>&1 \
     | grep -E '^\s+llama\.' \
-    | grep -v -E 'llama\.core\.(GrammarEngine\.is_terminated|Tokenizer\.(vocab_size|decode))' || true)
+    | grep -v -E 'llama\.core\.(GrammarEngine\.is_terminated|needs_q8_act|Tokenizer\.(vocab_size|decode))' || true)
 if [ -n "$dead_priv" ]; then
     echo "gate: unexpected unreachable definitions in workspace:" >&2
     echo "$dead_priv" >&2

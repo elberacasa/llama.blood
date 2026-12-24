@@ -80,6 +80,30 @@ pub fn ref_forward_token(
             for i in 0..config.kv_dim { v[i] = v[i] + kv_bias_buf[i].to_f64() }
         }
 
+        // Optional Qwen3 per-head Q/K RMSNorm before RoPE
+        if lw.q_norm is .Some(qn) {
+            let qn_buf = Vec.filled<f32>(config.head_dim, 0.0)
+            dequant_row(qn.quant, qn.bytes(data), config.head_dim, mut qn_buf)
+            for h in 0..config.n_heads {
+                let base = h * config.head_dim
+                let ss_h: f64 = 0.0
+                for d in 0..config.head_dim { ss_h += q[base + d] * q[base + d] }
+                let inv = 1.0 / (ss_h / config.head_dim.to_f64() + config.rms_norm_eps.to_f64()).sqrt()
+                for d in 0..config.head_dim { q[base + d] = q[base + d] * inv * qn_buf[d].to_f64() }
+            }
+        }
+        if lw.k_norm is .Some(kn) {
+            let kn_buf = Vec.filled<f32>(config.head_dim, 0.0)
+            dequant_row(kn.quant, kn.bytes(data), config.head_dim, mut kn_buf)
+            for h in 0..config.n_kv_heads {
+                let base = h * config.head_dim
+                let ss_h: f64 = 0.0
+                for d in 0..config.head_dim { ss_h += k[base + d] * k[base + d] }
+                let inv = 1.0 / (ss_h / config.head_dim.to_f64() + config.rms_norm_eps.to_f64()).sqrt()
+                for d in 0..config.head_dim { k[base + d] = k[base + d] * inv * kn_buf[d].to_f64() }
+            }
+        }
+
         // RoPE
         for h in 0..config.n_heads {
             let base = h * config.head_dim
@@ -191,7 +215,7 @@ priv fn zero_alloc_forward_step(
     }
 }
 
-test "transformer forward pass matches scalar f64 reference across Llama and Qwen2" {
+test "transformer forward pass matches scalar f64 reference across Llama, Qwen2, and Qwen3" {
     // 1. Llama (Norm RoPE, GQA 4q/2kv, tied embeddings)
     let llama_buf = build_synthetic_gguf("llama", 32, 32, 2, 4, 2, 64, 16, true, false)
     let cfg = ModelConfig.from_gguf(llama_buf, 16)?
@@ -275,4 +299,61 @@ test "forward_token decode performs zero heap allocations" {
     zero_alloc_forward_step(cfg, weights, buf, mut kv, mut st, 2, 1)?
     zero_alloc_forward_step(cfg, weights, buf, mut kv, mut st, 3, 2)?
     assert st.logits.len() == 64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_forward_batch(
+    config: ModelConfig,
+    weights: ModelWeights,
+    data: [u8],
+    mut kv: KvCache,
+    mut s: ScratchState,
+    mut bs: BatchScratch,
+    tokens: [u32],
+    pos0: u64,
+) fails { Error } {
+    provide { Compute.Serial } {
+        forward_batch(config, weights, data, mut kv, mut s, mut bs, tokens, pos0, .Decode)?
+    }
+}
+
+test "forward_batch matches sequential forward_token and performs zero heap allocations" {
+    let buf = build_synthetic_gguf("qwen2", 64, 32, 2, 4, 2, 64, 32, false, true)
+    let cfg = ModelConfig.from_gguf(buf, 32)?
+    let weights = ModelWeights.from_gguf(buf, mut cfg)?
+
+    let seq: [u32; 8] = [1, 7, 13, 3, 21, 9, 4, 15]
+
+    // Sequential reference
+    let kv_seq = KvCache.new(cfg)
+    let st_seq = ScratchState.new(cfg, buf, weights.rope_freqs)
+    provide { Compute.Serial } {
+        for i in 0..8u64 {
+            let mode = if i == 7 { ForwardMode.Decode } else { ForwardMode.Prefill }
+            forward_token(cfg, weights, buf, mut kv_seq, mut st_seq, seq[i], i, mode)?
+        }
+    }
+
+    // Batched (zero-alloc verified!)
+    let kv_bat = KvCache.new(cfg)
+    let st_bat = ScratchState.new(cfg, buf, weights.rope_freqs)
+    let bs = BatchScratch.new(cfg)
+    zero_alloc_forward_batch(cfg, weights, buf, mut kv_bat, mut st_bat, mut bs, seq, 0)?
+
+    for v in 0..cfg.n_vocab {
+        let diff = (st_bat.logits[v] - st_seq.logits[v]).abs()
+        let scale = 1.0 + st_seq.logits[v].abs()
+        assert diff / scale < 1.0e-4
+    }
+
+    // Verify follow-up decode token at pos=8 also matches!
+    provide { Compute.Serial } {
+        forward_token(cfg, weights, buf, mut kv_seq, mut st_seq, 11, 8, .Decode)?
+        forward_token(cfg, weights, buf, mut kv_bat, mut st_bat, 11, 8, .Decode)?
+    }
+    for v in 0..cfg.n_vocab {
+        let diff = (st_bat.logits[v] - st_seq.logits[v]).abs()
+        let scale = 1.0 + st_seq.logits[v].abs()
+        assert diff / scale < 1.0e-4
+    }
 }

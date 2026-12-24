@@ -84,6 +84,7 @@
               class="model-card"
               data-model-url="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"
               data-model-label="SmolLM2-135M-Instruct-Q4_K_M.gguf"
+              data-model-size="~105 MB"
             >
               <div class="model-card-top">
                 <span class="model-card-name">SmolLM2-135M · Q4_K_M</span>
@@ -99,6 +100,7 @@
               class="model-card"
               data-model-url="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf"
               data-model-label="SmolLM2-135M-Instruct-Q8_0.gguf"
+              data-model-size="~145 MB"
             >
               <div class="model-card-top">
                 <span class="model-card-name">SmolLM2-135M · Q8_0</span>
@@ -109,12 +111,44 @@
                 <span>HF CDN</span>
               </div>
             </button>
+
+            <button
+              class="model-card"
+              data-model-url="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+              data-model-label="qwen2.5-0.5b-instruct-q4_k_m.gguf"
+              data-model-size="~379 MB"
+            >
+              <div class="model-card-top">
+                <span class="model-card-name">Qwen2.5-0.5B · Q4_K_M</span>
+                <span class="badge" data-cache-badge>~379 MB</span>
+              </div>
+              <div class="model-card-sub">
+                <span>4-bit K-quant · Strong JSON &amp; coding</span>
+                <span>HF CDN</span>
+              </div>
+            </button>
+
+            <button
+              class="model-card"
+              data-model-url="https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf"
+              data-model-label="Qwen3-0.6B-Q8_0.gguf"
+              data-model-size="~610 MB"
+            >
+              <div class="model-card-top">
+                <span class="model-card-name">Qwen3-0.6B · Q8_0</span>
+                <span class="badge" data-cache-badge>~610 MB</span>
+              </div>
+              <div class="model-card-sub">
+                <span>8-bit · QK-RMSNorm · Thinking-ready</span>
+                <span>HF CDN</span>
+              </div>
+            </button>
           </div>
 
           <div id="dropzone" class="dropzone" role="button" tabindex="0">
             <input id="file-input" type="file" accept=".gguf" class="hidden">
             <div class="dropzone-label">Drop local .gguf or browse</div>
-            <div class="dropzone-sub">Llama 3 · Qwen2.5 · SmolLM2 · Mistral (100% local)</div>
+            <div class="dropzone-sub">Llama 3 · Qwen2.5 · Qwen3 · SmolLM2 · Mistral (100% local)</div>
           </div>
 
           <div id="progress-box" class="progress-box hidden">
@@ -225,7 +259,7 @@
               <div class="empty-kicker">Freestanding WebAssembly · Pure Blood</div>
               <h1 class="empty-title">Run GGUF LLMs right inside your browser</h1>
               <p class="empty-desc">
-                Zero <code>unsafe</code>, zero host imports, zero server calls. Load a SmolLM2 preset on the left (cached locally in Browser Cache API) or drag any Llama 3, Qwen2.5, or Mistral <code>.gguf</code> file onto this window.
+                Zero <code>unsafe</code>, zero host imports, zero server calls. Load a preset on the left (streamed straight into WASM and cached in Browser Cache API) or drag any Llama 3, Qwen2.5, Qwen3, SmolLM2, or Mistral <code>.gguf</code> file onto this window.
               </p>
               <div class="starter-grid">
                 <button class="starter-btn" data-starter-mode="free" data-starter-prompt="Explain how WebAssembly SIMD speeds up quantized matrix multiplication in three concise bullet points.">
@@ -805,7 +839,7 @@
           badge.textContent = 'Cached';
           badge.classList.add('cached');
         } else {
-          badge.textContent = card.dataset.modelLabel.includes('Q4_K_M') ? '~105 MB' : '~145 MB';
+          badge.textContent = card.dataset.modelSize || '';
           badge.classList.remove('cached');
         }
       }
@@ -840,16 +874,22 @@
               : `${fmtMB(msg.loaded)}${speed}`;
             btnCancelDl.classList.remove('hidden');
           } else if (msg.phase === 'cache') {
-            progressPhase.textContent = 'Reading from Cache API...';
-            progressPct.textContent = '100%';
-            progressFill.style.width = '100%';
-            progressBytes.textContent = msg.total ? fmtMB(msg.total) : 'Cached locally';
+            const pct = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : 100;
+            progressPhase.textContent = 'Streaming from Cache API...';
+            progressPct.textContent = msg.total > 0 ? `${pct.toFixed(0)}%` : '--';
+            progressFill.style.width = `${pct}%`;
+            progressBytes.textContent = msg.total > 0
+              ? `${fmtMB(msg.loaded)} / ${fmtMB(msg.total)}`
+              : msg.loaded > 0 ? fmtMB(msg.loaded) : 'Cached locally';
             btnCancelDl.classList.add('hidden');
           } else if (msg.phase === 'read') {
-            progressPhase.textContent = 'Reading local file...';
-            progressPct.textContent = '50%';
-            progressFill.style.width = '50%';
-            progressBytes.textContent = fmtMB(msg.total || 0);
+            const pct = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : 0;
+            progressPhase.textContent = 'Streaming local file...';
+            progressPct.textContent = msg.total > 0 ? `${pct.toFixed(0)}%` : '--';
+            progressFill.style.width = `${pct}%`;
+            progressBytes.textContent = msg.total > 0
+              ? `${fmtMB(msg.loaded)} / ${fmtMB(msg.total)}`
+              : fmtMB(msg.loaded || 0);
             btnCancelDl.classList.add('hidden');
           } else {
             progressPhase.textContent = 'Initializing WASM session...';
@@ -862,6 +902,7 @@
 
         case 'load_cancelled':
           isLoadingModel = false;
+          if (!modelLoaded) activeModelUrl = null;
           progressBox.classList.add('hidden');
           updateUiState();
           break;
@@ -894,7 +935,7 @@
         case 'unloaded':
           modelLoaded = false;
           modelInfo = null;
-          activeModelUrl = null;
+          if (!isLoadingModel) activeModelUrl = null;
           modelMeta.classList.add('hidden');
           updateKvHud(0, 0);
           updateUiState();
@@ -1004,6 +1045,7 @@
         case 'error':
           isLoadingModel = false;
           isGenerating = false;
+          if (!modelLoaded) activeModelUrl = null;
           progressBox.classList.add('hidden');
           statusDot.dataset.state = 'error';
           appendErrorBanner(msg.message);
