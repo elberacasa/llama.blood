@@ -40,11 +40,11 @@ else
 fi
 
 echo "==> [2/3] llama.blood bench (serial 1T + parallel ${THREADS}T)"
-./target/llama-blood bench "$MODEL" --prompt-len 64 --gen-len 128 --serial
-./target/llama-blood bench "$MODEL" --prompt-len 64 --gen-len 128 -t "$THREADS"
+./target/llama-blood bench "$MODEL" --prompt-len 128 --gen-len 128 --serial
+./target/llama-blood bench "$MODEL" --prompt-len 128 --gen-len 128 -t "$THREADS"
 
 if command -v llama-bench >/dev/null 2>&1; then
     echo "==> [3/3] llama-bench CPU rival (-ngl 0, 1T & ${THREADS}T)"
-    llama-bench -m "$MODEL" -ngl 0 -t 1 -p 64 -n 128 -r 3 2>/dev/null
-    llama-bench -m "$MODEL" -ngl 0 -t "$THREADS" -p 64 -n 128 -r 3 2>/dev/null
+    llama-bench -m "$MODEL" -ngl 0 -t 1 -p 128 -n 128 -r 3 2>/dev/null
+    llama-bench -m "$MODEL" -ngl 0 -t "$THREADS" -p 128 -n 128 -r 3 2>/dev/null
 fi

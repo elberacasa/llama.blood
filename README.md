@@ -1,24 +1,112 @@
-# `llama.blood`
+<div align="center">
 
-[![llama.blood, type 0 negative: 0 unsafe, 0 host imports, 0 allocations per token](web/card.png)](https://elberacasa.github.io/llama.blood/)
+<a href="https://elberacasa.github.io/llama.blood/">
+  <img src="web/card.png" alt="llama.blood, type 0 negative: 0 unsafe, 0 host imports, 0 allocations per token" width="100%">
+</a>
 
-**A zero-`unsafe`, zero-allocation-decode GGUF LLM inference engine written in pure Blood — running real Llama 2/3/3.2, Qwen2/2.5, Qwen3, SmolLM2, and Mistral models natively up to 1,515 tok/s prefill & 421 tok/s decode (with grammar-guided sparse `lm_head` making JSON Schema *faster* than unconstrained, and lossless `--draft` speculative decoding beating `llama.cpp` CPU) plus a `143.5 KiB` zero-import browser WebAssembly runtime.**
+<br>
+
+**A zero-`unsafe`, zero-allocation-decode GGUF LLM inference engine written in pure Blood.**<br>
+128-line transformer · up to **1,515 tok/s** prefill & **418.5 tok/s** decode on CPU · grammar-guided sparse `lm_head` faster than unconstrained · lossless `--draft` speculative decoding beating `llama.cpp` CPU · **`143.5 KiB`** zero-import WebAssembly runtime.
+
+<p>
+  <a href="https://github.com/elberacasa/llama.blood/actions/workflows/ci.yml"><img src="https://github.com/elberacasa/llama.blood/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://elberacasa.github.io/llama.blood/"><img src="https://img.shields.io/badge/playground-live%20in%20browser-d8102f?style=flat" alt="Live Playground"></a>
+  <img src="https://img.shields.io/badge/wasm-143.5%20KiB%20%C2%B7%200%20imports-120a0c?style=flat" alt="WASM 143.5 KiB 0 imports">
+  <img src="https://img.shields.io/badge/blood-v0.0.22-8f0a22?style=flat" alt="Blood v0.0.22">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-54494b?style=flat" alt="MIT License"></a>
+</p>
+
+<p>
+  <a href="https://elberacasa.github.io/llama.blood/"><strong>Live Browser Playground</strong></a> &nbsp;&middot;&nbsp;
+  <a href="core/transformer.blood">128-Line Transformer</a> &nbsp;&middot;&nbsp;
+  <a href="#benchmarks--parity-receipts">Benchmarks</a> &nbsp;&middot;&nbsp;
+  <a href="#quickstart">Quickstart</a> &nbsp;&middot;&nbsp;
+  <a href="AGENTS.md">Engineering Constitution</a>
+</p>
+
+</div>
 
 ---
 
-## Why This Exists
+## Live in Your Browser (Zero Install, 0 Host Imports)
 
-`llama.blood` is the Blood-era spiritual successor to Karpathy's `llama2.c` — designed to be read cover-to-cover in one afternoon, yet engineered with mechanical sympathy:
+The [live site](https://elberacasa.github.io/llama.blood/) boots a real `344 KB` model inside [`web/llama.wasm`](web/llama.wasm) (`new WebAssembly.Instance(mod, {})`) the moment it opens, lets you scrub all 151,936 vocabulary rows of a recorded sparse JSON run, replays 37 rounds of lossless speculative decoding, walks through all 128 lines of [`core/transformer.blood`](core/transformer.blood), and ends at a full local chat playground where you can run `SmolLM2-135M`, `Qwen2.5-0.5B`, `Qwen3-0.6B`, or any `.gguf` dropped from disk.
 
-- **Zero `unsafe`, zero C FFI, zero host capabilities in `llama.core` (`caps: []`).** One single dependency (`gguf`). The entire decoder forward pass — including Llama 3, Qwen2.5 QKV bias, Qwen3 per-head QK-RMSNorm, and 1-pass multi-core FlashAttention — lives in **128 lines** ([core/transformer.blood](core/transformer.blood)).
-- **Compiler-enforced zero heap allocations per token.** `@budget(max_heap_allocs: 0)` traps immediately in tests if `forward_token`, `forward_batch`, `SpeculativeSession.step_round`, `compute_allowed_ids`, `sample`, or `Session.step_id` allocates a single byte on the heap.
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <a href="https://elberacasa.github.io/llama.blood/#spin">
+        <img src="docs/preview-centrifuge.png" alt="Centrifuge visualization: 151,936 Qwen2.5 vocabulary rows collapsed to 16 legal rows under a JSON Schema" width="100%">
+      </a>
+      <br>
+      <sub><strong>Sparse <code>lm_head</code> Centrifuge</strong> — throws out 99.8% of vocabulary rows <em>before</em> scoring (<a href="https://elberacasa.github.io/llama.blood/#spin">try it live</a>)</sub>
+    </td>
+    <td width="50%" align="center">
+      <a href="https://elberacasa.github.io/llama.blood/#bedside">
+        <img src="docs/preview-bedside.png" alt="Bedside live WebAssembly playground with hanging GGUF model bags, live tok/s vitals, and constrained regex output" width="100%">
+      </a>
+      <br>
+      <sub><strong>The Bedside Playground</strong> — 0 host imports, 1x peak RAM, live JSON Schema &amp; Regex (<a href="https://elberacasa.github.io/llama.blood/#bedside">hang a bag</a>)</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Why `llama.blood`
+
+`llama.blood` is a Blood-era spiritual successor to Karpathy's `llama2.c` — designed to be read cover-to-cover in one afternoon, yet built with mechanical sympathy and compiler-enforced invariants:
+
+- **Zero `unsafe`, zero C FFI, zero host capabilities in `llama.core` (`caps: []`).** One single dependency (`gguf`). The entire decoder forward pass — Llama 2/3/3.2, Qwen2/2.5 QKV bias, Qwen3 per-head QK-RMSNorm, Mistral, and 1-pass multi-core FlashAttention — fits in **128 lines** ([core/transformer.blood](core/transformer.blood)).
+- **Compiler-enforced zero heap allocations per token.** `@budget(max_heap_allocs: 0)` traps in tests if `forward_token` (under both `Compute.Serial` and `Compute.Parallel`), `forward_batch`, `SpeculativeSession.step_round`, `compute_allowed_ids`, `sample`, or `Session.step_id` allocates a single byte on the heap.
 - **1-Pass Multi-Core Online FlashAttention + Safe Hardware SIMD (`i8x16.sdot`, `i32x4`, `f16x4`, `f32x4.fma`).** Online streaming attention uses `O(1)` attention memory (no `n_heads x max_seq_len` matrix) and scales across CPU cores alongside SIMD `Q8_0`/`Q8_K` activation quantization, spill-free multi-row GEMV, and fused QKV/SwiGLU 8-token prefill GEMM across **9 GGML formats** (`F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) — zero `unsafe`, zero inline assembly, zero BLAS.
-- **Grammar-Guided Sparse `lm_head` — Structured Output *Faster* Than Unconstrained.** Our pure-Blood JSON Schema PDA and Regex NFA precompute an inverted first-byte bucket index and `O(1)` plain-string flags, then evaluate ONLY grammar-allowed rows of `output.weight` (`Compute.matvec_sparse`) — or skip 100% of `lm_head` on forced single-token transitions — skipping up to **99.8% of vocabulary rows** with **100% bit-for-bit parity** on both native CPU (`Llama-3.2-1B`: `122.9 -> 138.5 tok/s`) and browser WASM (`Qwen2.5-0.5B`: `7.1 -> 10.9 tok/s`).
-- **Lossless Draft-Model Speculative Decoding (`--draft`).** Pure-Blood Leviathan et al. (2023) draft-and-verify over `forward_batch_logits` verifies up to 8 positions in one weight-reusing GEMM pass with in-place KV rollback and `0` decode heap allocations — delivering **100% byte-for-byte identical** output up to **+39% faster** (`SmolLM2-1.7B + 135M`: `114.4 tok/s`, beating `llama.cpp` CPU's `101.9 tok/s`).
+- **Grammar-Guided Sparse `lm_head` — Structured Output *Faster* Than Unconstrained.** Pure-Blood JSON Schema PDA and Regex NFA precompute an inverted first-byte bucket index and `O(1)` plain-string flags, then evaluate ONLY grammar-allowed rows of `output.weight` (`Compute.matvec_sparse`) — or skip 100% of `lm_head` on forced single-token transitions — skipping up to **99.8% of vocabulary rows** with **100% bit-for-bit parity** on native CPU (`Llama-3.2-1B`: `122.9 -> 138.5 tok/s`) and browser WASM (`Qwen2.5-0.5B`: `7.1 -> 10.9 tok/s`).
+- **Lossless Draft-Model Speculative Decoding (`--draft`).** Pure-Blood Leviathan et al. (2023) draft-and-verify over `forward_batch_logits` verifies up to 8 positions in one weight-reusing GEMM pass with in-place KV rollback and `0` decode heap allocations — **100% byte-for-byte identical** output up to **+39% faster** (`SmolLM2-1.7B + 135M`: `114.4 tok/s`, beating `llama.cpp` CPU's `101.9 tok/s`).
 - **Typed effects as hardware abstraction (`service Compute`).** The transformer declares `needs { Compute }` and never mentions threads or OS targets. Native CLI provides `Compute.Parallel` / `Compute.ParallelBounded`; browser WASM provides `Compute.Serial`.
-- **`143.5 KiB` gzipped freestanding WebAssembly (`0` host imports, 1x peak RAM).** Instantiates with `new WebAssembly.Instance(mod, {})`, streams multi-hundred-MB GGUF weights via `ll_buf_*`/`ll_load_buf`, and exposes live `SPARSE LM_HEAD` telemetry (`ll_sparse_stats`) in the browser HUD.
+- **`143.5 KiB` gzipped freestanding WebAssembly (`0` host imports, 1x peak RAM).** Instantiates with `new WebAssembly.Instance(mod, {})`, streams multi-hundred-MB GGUF weights via `ll_buf_*`/`ll_load_buf`, and exposes live sparse `lm_head` telemetry (`ll_sparse_stats`).
 - **OpenAI HTTP/1.1 + SSE server with multi-turn KV-cache prefix reuse.** `llama.blood serve` reuses unchanged prompt/history KV prefixes across turns (`Session.rewind`) and returns `timings` (including `cache_n` and `lm_head_skip_pct`) alongside `response_format` JSON Schema enforcement.
-- **Rules enforced in code, not prose.** [cli/drift_tests.blood](cli/drift_tests.blood) and [scripts/gate.sh](scripts/gate.sh) enforce zero-alloc budgets, zero lint findings (`{"lexicon": true}`), zero broken links, synced module docs, and a hard `<= 200` LOC cap on `core/transformer.blood`.
+- **Rules enforced in code, not prose.** [cli/drift_tests.blood](cli/drift_tests.blood), [studio/check.mjs](studio/check.mjs), and [scripts/gate.sh](scripts/gate.sh) enforce zero-alloc budgets, zero lint findings (`{"lexicon": true}`), zero broken links, zero `std.perf.` in `core/`, synced docs/site/WASM, and a hard `<= 200` LOC cap on `core/transformer.blood`.
+
+---
+
+## Code Taste
+
+**Pure-NEON `Q4_K` `SDOT` + `mla.4s` in zero-`unsafe` Blood** ([core/quant.blood](core/quant.blood)):
+
+```blood
+let a1 = std.simd.i8x16.sdot(zero4, raw0 & mask_lo, x_lo0)
+a1 = std.simd.i8x16.sdot(a1, raw1 & mask_lo, x_lo1)
+let a2 = std.simd.i8x16.sdot(zero4, (raw0 >> sh4) & mask_lo, x_hi0)
+a2 = std.simd.i8x16.sdot(a2, (raw1 >> sh4) & mask_lo, x_hi1)
+let next_sumi = sumi + a1 * std.simd.i32x4.splat(sc1) + a2 * std.simd.i32x4.splat(sc2)
+```
+
+**Swapping multi-core CPU vs. freestanding WASM in one `provide` line** ([cli/main.blood](cli/main.blood), [wasm/exports.blood](wasm/exports.blood)):
+
+```blood
+// Native CLI: dynamic work-stealing across CPU cores (or bounded with --threads N)
+provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } {
+    session.step(mmap.view_of())?
+}
+
+// Browser WebAssembly: zero-import single-core SIMD
+provide { llama.core.Compute.Serial } {
+    session.step(wasm_buf)?
+}
+```
+
+**Compiler-enforced zero-allocation decode gate** ([core/transformer_tests.blood](core/transformer_tests.blood), [core/engine_tests.blood](core/engine_tests.blood)):
+
+```blood
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_forward_step_with_compute(
+    cfg: ModelConfig, weights: ModelWeights, data: [u8],
+    mut kv: KvCache, mut s: ScratchState, token: u32, pos: u64,
+) needs { Compute } fails { Error } {
+    forward_token(cfg, weights, data, mut kv, mut s, token, pos, .Decode)?
+}
+```
 
 ---
 
@@ -58,43 +146,6 @@ flowchart LR
 | [cli/main.blood](cli/main.blood) | Zero-copy `mmap` CLI: `inspect`, `run`, `chat`, `bench`, `serve` with `-t`/`--threads` and `--draft` speculative decoding |
 | [cli/server.blood](cli/server.blood) | OpenAI-compatible HTTP/1.1 + SSE server with multi-turn KV prefix reuse, `timings`, and `response_format` JSON Schema |
 | [wasm/exports.blood](wasm/exports.blood) | Freestanding zero-import `wasm32-unknown-unknown` C ABI with 1x-RAM streaming `ll_buf_*` loader and `ll_sparse_stats` |
-
----
-
-## Code Taste
-
-**Pure-NEON `Q4_K` `SDOT` + `mla.4s` in zero-`unsafe` Blood** (`core/quant.blood`):
-
-```blood
-let a1 = std.simd.i8x16.sdot(zero4, raw0 & mask_lo, x_lo0)
-a1 = std.simd.i8x16.sdot(a1, raw1 & mask_lo, x_lo1)
-let a2 = std.simd.i8x16.sdot(zero4, (raw0 >> sh4) & mask_lo, x_hi0)
-a2 = std.simd.i8x16.sdot(a2, (raw1 >> sh4) & mask_lo, x_hi1)
-let next_sumi = sumi + a1 * std.simd.i32x4.splat(sc1) + a2 * std.simd.i32x4.splat(sc2)
-```
-
-**Swapping multi-core CPU vs. freestanding WASM in one `provide` line** (`cli/main.blood`, `wasm/exports.blood`):
-
-```blood
-// Native CLI: dynamic work-stealing across CPU cores (or bounded with --threads N)
-provide { std.tasks.PoolTasks, llama.core.Compute.Parallel } {
-    session.step(mmap.view_of())?
-}
-
-// Browser WebAssembly: zero-import single-core SIMD
-provide { llama.core.Compute.Serial } {
-    session.step(wasm_buf)?
-}
-```
-
-**Compiler-enforced zero-allocation decode gate** (`core/engine_tests.blood`):
-
-```blood
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_step_id(mut sess: Session, data: [u8]) -> DecodeIdOutcome fails { Error } {
-    provide { Compute.Serial } { sess.step_id(data)? }
-}
-```
 
 ---
 
@@ -162,29 +213,52 @@ blood build llama.cli.main --lto thin --opt 3 -o target/llama-blood
 ./target/llama-blood run target.gguf --draft draft.gguf --draft-tokens 3 --chat --greedy --stats \
   -p "Write a Python Fibonacci function with memoization."
 
-# Run the complete self-contained terminal demo
+# Run the self-contained terminal demo (uses bundled stories260k.gguf, or full suite if models/ is populated)
 ./scripts/demo.sh
 
 # Interactive multi-turn chat (KV cache preserved across turns)
 ./target/llama-blood chat model.gguf
 
 # Benchmark prefill, decode, and verify 0 decode allocations
-./target/llama-blood bench model.gguf --prompt-len 64 --gen-len 128 --threads 6
+./target/llama-blood bench model.gguf --prompt-len 128 --gen-len 128 --threads 6
 
 # OpenAI-compatible HTTP/1.1 + SSE server (KV prefix reuse, timings, response_format json_schema)
 ./target/llama-blood serve model.gguf --port 8080 --threads 6
 ```
 
+Query the local OpenAI server with any OpenAI SDK or `curl`:
+
+```sh
+curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Extract: Ada Lovelace, age 36, London."}],
+    "stream": true,
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "person",
+        "schema": {
+          "type": "object",
+          "properties": {"name": {"type": "string"}, "age": {"type": "integer"}, "city": {"type": "string"}},
+          "required": ["name", "age", "city"],
+          "additionalProperties": false
+        }
+      }
+    }
+  }'
+```
+
 ### Browser WebAssembly Playground
 
-The site is the playground. It opens with a 344 KB `stories260K` already running in [web/llama.wasm](web/llama.wasm), replays a recorded sparse `lm_head` run and a recorded speculative run, and ends at a full chat: one-click `SmolLM2-135M`, `Qwen2.5-0.5B` and `Qwen3-0.6B`, any `.gguf` you drop on it, and live JSON Schema and regex decoding. Serve [web/index.html](web/index.html) locally:
+Open the live playground at **[elberacasa.github.io/llama.blood](https://elberacasa.github.io/llama.blood/)**, or serve [web/index.html](web/index.html) locally:
 
 ```sh
 python3 -m http.server -d web 8000
 # Open http://localhost:8000
 ```
 
-To rebuild `web/llama.wasm` from source (requires LLVM Clang with `wasm32` + `wasm-ld` + `wasm-opt`):
+To rebuild [`web/llama.wasm`](web/llama.wasm) from source (requires LLVM Clang with `wasm32` + `wasm-ld` + `wasm-opt`):
 
 ```sh
 ./scripts/gate.sh --build-wasm
@@ -201,13 +275,13 @@ To rebuild `web/llama.wasm` from source (requires LLVM Clang with `wasm32` + `wa
 
 ## Verification & Engineering Practices
 
-See [AGENTS.md](AGENTS.md) for the full code-enforced engineering constitution. Run the full verification gate anytime:
+See [AGENTS.md](AGENTS.md) for the full code-enforced engineering constitution (and [web/llms.txt](web/llms.txt) for a concise machine-readable summary). Run the full 6-stage verification gate anytime:
 
 ```sh
 ./scripts/gate.sh
 ```
 
-This runs `blood check`, `blood lint core/ cli/ wasm/` (`{"lexicon": true}`, 0 findings), `blood lint --dead`, all native unit + `pkg/verify` differential + `@budget(max_heap_allocs: 0)` + doc-drift tests, the V8 `web/smoke_test.mjs` zero-import WebAssembly harness, and `node studio/check.mjs` to verify site-to-engine sync.
+This runs `blood check`, `blood lint core/ cli/ wasm/` (`{"lexicon": true}`, 0 findings), `blood lint --dead`, all native unit + `pkg/verify` differential + `@budget(max_heap_allocs: 0)` (serial & parallel) + doc-drift tests, the V8 `web/smoke_test.mjs` zero-import WebAssembly harness, and `node studio/check.mjs` to verify site-to-engine sync.
 
 ## License
 

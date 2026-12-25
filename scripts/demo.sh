@@ -6,9 +6,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT}/target/llama-blood"
 THREADS="${LLAMA_DEMO_THREADS:-12}"
 
+BLOOD_BIN="${BLOOD:-blood}"
+if ! command -v "$BLOOD_BIN" >/dev/null 2>&1 && [ -x "$HOME/.blood/bin/blood" ]; then
+  BLOOD_BIN="$HOME/.blood/bin/blood"
+fi
+
 if [ ! -x "$BIN" ]; then
   echo "Building release binary target/llama-blood..."
-  BLOOD_CC="${BLOOD_CC:-/opt/homebrew/opt/llvm/bin/clang}" blood build --lto thin llama.cli.main -o "$BIN"
+  mkdir -p "$ROOT/target"
+  "$BLOOD_BIN" build llama.cli.main --lto thin --opt 3 -o "$BIN"
 fi
 
 banner() {
@@ -22,17 +28,25 @@ if [ -f "$ROOT/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf" ]; then
   "$BIN" inspect "$ROOT/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
 elif [ -f "$ROOT/models/SmolLM2-135M-Instruct-Q8_0.gguf" ]; then
   "$BIN" inspect "$ROOT/models/SmolLM2-135M-Instruct-Q8_0.gguf"
+else
+  "$BIN" inspect "$ROOT/web/data/stories260k.gguf"
 fi
 
 banner "2. Multi-Core SIMD FlashAttention + Fused GEMM (0 Decode Heap Allocations)"
+RAN_BENCH=0
 for m in \
   "$ROOT/models/SmolLM2-135M-Instruct-Q8_0.gguf" \
   "$ROOT/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" \
   "$ROOT/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf"; do
   if [ -f "$m" ]; then
     "$BIN" bench "$m" --prompt-len 128 --gen-len 128 -t "$THREADS"
+    RAN_BENCH=1
   fi
 done
+if [ "$RAN_BENCH" -eq 0 ]; then
+  "$BIN" bench "$ROOT/web/data/stories260k.gguf" --prompt-len 64 --gen-len 128 -t "$THREADS"
+  echo "(Tip: place SmolLM2 / Qwen2.5 / Llama-3.2 GGUF files in models/ to run the full multi-model & speculative suite.)"
+fi
 
 if [ -f "$ROOT/models/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf" ]; then
   banner "3. Grammar-Guided Sparse lm_head — JSON Schema FASTER Than Unconstrained!"
