@@ -215,6 +215,19 @@ priv fn zero_alloc_forward_step(
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_forward_step_with_compute(
+    cfg: ModelConfig,
+    weights: ModelWeights,
+    data: [u8],
+    mut kv: KvCache,
+    mut s: ScratchState,
+    token: u32,
+    pos: u64,
+) needs { Compute } fails { Error } {
+    forward_token(cfg, weights, data, mut kv, mut s, token, pos, .Decode)?
+}
+
 test "transformer forward pass matches scalar f64 reference across Llama, Qwen2, and Qwen3" {
     // 1. Llama (Norm RoPE, GQA 4q/2kv, tied embeddings)
     let llama_buf = build_synthetic_gguf("llama", 32, 32, 2, 4, 2, 64, 16, true, false)
@@ -299,6 +312,23 @@ test "forward_token decode performs zero heap allocations" {
     zero_alloc_forward_step(cfg, weights, buf, mut kv, mut st, 2, 1)?
     zero_alloc_forward_step(cfg, weights, buf, mut kv, mut st, 3, 2)?
     assert st.logits.len() == 64
+}
+
+test "forward_token decode under Compute.Parallel performs zero heap allocations" {
+    // Use n_vocab = 256 (>= PAR_MIN_ROWS = 128) so Compute.Parallel actually fans out across threads.
+    let buf = build_synthetic_gguf("llama", 256, 64, 1, 4, 2, 160, 8, false, false)
+    let cfg = ModelConfig.from_gguf(buf, 8)?
+    let weights = ModelWeights.from_gguf(buf, mut cfg)?
+    let kv = KvCache.new(cfg)
+    let st = ScratchState.new(cfg, buf, weights.rope_freqs)
+
+    // Warm up thread pool once, then enforce strict 0 heap allocations on the parallel hot path.
+    provide { std.tasks.PoolTasks, Compute.Parallel } {
+        forward_token(cfg, weights, buf, mut kv, mut st, 1, 0, .Decode)?
+        zero_alloc_forward_step_with_compute(cfg, weights, buf, mut kv, mut st, 2, 1)?
+        zero_alloc_forward_step_with_compute(cfg, weights, buf, mut kv, mut st, 3, 2)?
+    }
+    assert st.logits.len() == 256
 }
 
 @budget(max_heap_allocs: 0)

@@ -1,1329 +1,286 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>llama.blood — Pure Blood WebAssembly LLM Playground</title>
-  <link rel="stylesheet" href="./style.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama.blood: type 0 negative</title>
+<meta name="description" content="A GGUF language model engine in pure Blood. Zero unsafe, zero host imports, zero allocations per token. It runs on your CPU, and a small model is already running in this page.">
+<meta name="theme-color" content="#d8102f">
+<link rel="canonical" href="https://elberacasa.github.io/llama.blood/">
+<link rel="icon" href="./icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://elberacasa.github.io/llama.blood/">
+<meta property="og:title" content="llama.blood: type 0 negative">
+<meta property="og:description" content="A language model engine with nothing in it to reject. 0 unsafe, 0 host imports, 0 allocations per token.">
+<meta property="og:image" content="https://elberacasa.github.io/llama.blood/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A blood bag label reading: llama.blood, 0 negative.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="./fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="./fonts/openmono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="./style.css">
+<script type="module" src="./js/main.js"></script>
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Live Telemetry HUD -->
-    <header class="hud">
-      <div class="hud-brand">
-        <button id="btn-rail-toggle" class="icon-btn mobile-only" title="Models & Constraints">Models</button>
-        <div class="brand-mark" aria-hidden="true">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
-            <path d="M8 1.2C8 1.2 3 6.8 3 10.2A5 5 0 0 0 13 10.2C13 6.8 8 1.2 8 1.2Z"/>
-          </svg>
-        </div>
-        <span class="brand-name">llama<span class="dot">.</span>blood</span>
-        <span id="status-dot" class="status-dot" data-state="loading" title="Initializing WebAssembly"></span>
+<a class="skip" href="#bedside">Skip to the playground</a>
+
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <symbol id="wordmark" viewBox="-160 -905 4176 920"><path fill="currentColor" fill-rule="evenodd" d="M195 0H33V-520C33 -556 14 -572 -22 -572H-96C-138 -572 -160 -598 -160 -636C-160 -678 -134 -702 -92 -709L34 -730C22 -790 34 -862 78 -902C108 -866 118 -800 112 -742H124C122 -800 142 -866 190 -898C212 -846 210 -780 195 -726ZM52 -676A19 19 0 1 0 52 -638A19 19 0 1 0 52 -676ZM409 0L247 0L247-725L409-725M570 12Q540 12 517.5 2.5Q495-7 479.5-25.5Q464-44 456-72Q448-100 448-136Q448-179 461.5-213.5Q475-248 502.5-272Q530-296 571-308.5Q612-321 667-321L667-368Q667-381 665-389.5Q663-398 658-402.5Q653-407 643-407Q633-407 627-402.5Q621-398 618.5-390Q616-382 616-372L616-362L466-362Q465-366 465-369.5Q465-373 465-377Q465-428 486-464.5Q507-501 548.5-520.5Q590-540 651-540Q696-540 737-527Q778-514 803.5-479Q829-444 829-379L829-151Q829-138 835.5-129.5Q842-121 858-121L871-121L871-8Q851 2 827 7Q803 12 779 12Q753 12 733 4.5Q713-3 700.5-16Q688-29 684-48L680-48Q671-32 657-18.5Q643-5 622 3.5Q601 12 570 12M640-121Q649-121 654.5-126Q660-131 662.5-139Q665-147 666-157.5Q667-168 667-179L667-230Q642-230 631-221.5Q620-213 617.5-198.5Q615-184 615-166Q615-153 617.5-142.5Q620-132 625.5-126.5Q631-121 640-121M1052 0L890 0L890-528L1033-528L1042-469L1046-469Q1057-493 1071.5-509Q1086-525 1106.5-532.5Q1127-540 1155-540Q1199-540 1222.5-521.5Q1246-503 1255-469L1259-469Q1270-493 1284.5-509Q1299-525 1319-532.5Q1339-540 1367-540Q1410-540 1433.5-523Q1457-506 1466.5-475.5Q1476-445 1476-402L1476 0L1314 0L1314-350Q1314-358 1313-364.5Q1312-371 1309-375.5Q1306-380 1302-382.5Q1298-385 1292-385Q1279-385 1273-373.5Q1267-362 1265.5-343.5Q1264-325 1264-302L1264 0L1102 0L1102-350Q1102-358 1101-364.5Q1100-371 1097-375.5Q1094-380 1090-382.5Q1086-385 1080-385Q1067-385 1061-373.5Q1055-362 1053.5-343.5Q1052-325 1052-302M1634 12Q1604 12 1581.5 2.5Q1559-7 1543.5-25.5Q1528-44 1520-72Q1512-100 1512-136Q1512-179 1525.5-213.5Q1539-248 1566.5-272Q1594-296 1635-308.5Q1676-321 1731-321L1731-368Q1731-381 1729-389.5Q1727-398 1722-402.5Q1717-407 1707-407Q1697-407 1691-402.5Q1685-398 1682.5-390Q1680-382 1680-372L1680-362L1530-362Q1529-366 1529-369.5Q1529-373 1529-377Q1529-428 1550-464.5Q1571-501 1612.5-520.5Q1654-540 1715-540Q1760-540 1801-527Q1842-514 1867.5-479Q1893-444 1893-379L1893-151Q1893-138 1899.5-129.5Q1906-121 1922-121L1935-121L1935-8Q1915 2 1891 7Q1867 12 1843 12Q1817 12 1797 4.5Q1777-3 1764.5-16Q1752-29 1748-48L1744-48Q1735-32 1721-18.5Q1707-5 1686 3.5Q1665 12 1634 12M1704-121Q1713-121 1718.5-126Q1724-131 1726.5-139Q1729-147 1730-157.5Q1731-168 1731-179L1731-230Q1706-230 1695-221.5Q1684-213 1681.5-198.5Q1679-184 1679-166Q1679-153 1681.5-142.5Q1684-132 1689.5-126.5Q1695-121 1704-121M2418 12Q2373 12 2349-8.5Q2325-29 2311-59L2306-59L2297 0L2162 0L2162-725L2325-725L2325-469L2330-469Q2337-489 2349-505Q2361-521 2380-530.5Q2399-540 2427-540Q2473-540 2499.5-511.5Q2526-483 2537.5-423.5Q2549-364 2549-272Q2549-179 2537-115.5Q2525-52 2496.5-20Q2468 12 2418 12M2352-133Q2363-133 2369.5-140.5Q2376-148 2379-164.5Q2382-181 2382-208L2382-309Q2382-337 2379-353Q2376-369 2369.5-376.5Q2363-384 2352-384Q2343-384 2337.5-380Q2332-376 2329-367Q2326-358 2325-344Q2324-330 2324-309L2324-208Q2324-181 2326-164.5Q2328-148 2334-140.5Q2340-133 2352-133M2750 0L2588 0L2588-725L2750-725M2985 12Q2918 12 2874.5-17.5Q2831-47 2810-108Q2789-169 2789-264Q2789-359 2810-420Q2831-481 2874.5-510.5Q2918-540 2985-540Q3052-540 3095.5-510.5Q3139-481 3160.5-420Q3182-359 3182-264Q3182-169 3160.5-108Q3139-47 3095.5-17.5Q3052 12 2985 12M2985-121Q2997-121 3003.5-127.5Q3010-134 3012.5-152.5Q3015-171 3015-205L3015-322Q3015-357 3012.5-375Q3010-393 3003.5-400Q2997-407 2985-407Q2974-407 2967.5-400Q2961-393 2958.5-375Q2956-357 2956-322L2956-205Q2956-171 2958.5-152.5Q2961-134 2967.5-127.5Q2974-121 2985-121M3404 12Q3337 12 3293.5-17.5Q3250-47 3229-108Q3208-169 3208-264Q3208-359 3229-420Q3250-481 3293.5-510.5Q3337-540 3404-540Q3471-540 3514.5-510.5Q3558-481 3579.5-420Q3601-359 3601-264Q3601-169 3579.5-108Q3558-47 3514.5-17.5Q3471 12 3404 12M3404-121Q3416-121 3422.5-127.5Q3429-134 3431.5-152.5Q3434-171 3434-205L3434-322Q3434-357 3431.5-375Q3429-393 3422.5-400Q3416-407 3404-407Q3393-407 3386.5-400Q3380-393 3377.5-375Q3375-357 3375-322L3375-205Q3375-171 3377.5-152.5Q3380-134 3386.5-127.5Q3393-121 3404-121M3758 12Q3709 12 3680-20Q3651-52 3639-115.5Q3627-179 3627-272Q3627-364 3638.5-423.5Q3650-483 3677-511.5Q3704-540 3749-540Q3778-540 3796.5-530.5Q3815-521 3827-505Q3839-489 3846-469L3851-469L3851-725L4014-725L4014 0L3879 0L3870-59L3865-59Q3852-29 3827.5-8.5Q3803 12 3758 12M3824-133Q3836-133 3842-140.5Q3848-148 3850-164.5Q3852-181 3852-208L3852-309Q3852-330 3851-344Q3850-358 3847-367Q3844-376 3838.5-380Q3833-384 3824-384Q3813-384 3806.5-376.5Q3800-369 3797-353Q3794-337 3794-309L3794-208Q3794-181 3797-164.5Q3800-148 3806.5-140.5Q3813-133 3824-133"/><path class="dot" d="M2032 -238L2104.5 -114.5A84 84 0 1 1 1959.5 -114.5Z"/></symbol>
+  <symbol id="llama" viewBox="-170 -910 390 920"><path fill="currentColor" fill-rule="evenodd" d="M195 0H33V-520C33 -556 14 -572 -22 -572H-96C-138 -572 -160 -598 -160 -636C-160 -678 -134 -702 -92 -709L34 -730C22 -790 34 -862 78 -902C108 -866 118 -800 112 -742H124C122 -800 142 -866 190 -898C212 -846 210 -780 195 -726ZM52 -676A19 19 0 1 0 52 -638A19 19 0 1 0 52 -676Z"/></symbol>
+  <symbol id="drop" viewBox="0 0 24 32"><path fill="currentColor" d="M12 0 21.6 15.5A11.2 11.2 0 1 1 2.4 15.5Z"/></symbol>
+  <symbol id="clump" viewBox="0 0 26 26"><g fill="currentColor"><circle cx="9" cy="7.5" r="3.4"/><circle cx="14.5" cy="6" r="2.1"/><circle cx="18.6" cy="9.8" r="3"/><circle cx="6" cy="13.4" r="2.4"/><circle cx="12.4" cy="13" r="3.7"/><circle cx="20.2" cy="15.8" r="2"/><circle cx="8.2" cy="19" r="2.9"/><circle cx="15.6" cy="19.6" r="3.2"/><circle cx="12" cy="23" r="1.3"/><circle cx="21" cy="20.4" r="1.1"/><circle cx="3.6" cy="9.4" r="1.2"/></g></symbol>
+</svg>
+
+<header class="bag" id="top">
+  <canvas class="fluid" id="fluid" aria-hidden="true"></canvas>
+  <div class="weld" aria-hidden="true"></div>
+  <nav class="nav" aria-label="Page">
+    <a class="nav-mark" href="#top" aria-label="llama.blood, top of page"><svg aria-hidden="true"><use href="#llama"/></svg></a>
+    <a href="#spin">centrifuge</a><a href="#crossmatch">cross-match</a><a href="#source">source</a><a href="#lab">lab report</a>
+    <span class="nav-end">
+      <button type="button" id="sound" class="nav-btn" aria-pressed="false">sound off</button>
+      <a class="nav-cta" href="#bedside">run a model</a>
+    </span>
+  </nav>
+
+  <div class="label" id="label">
+    <div class="q q-id">
+      <svg class="barcode" data-code="LLAMA.BLOOD 0-NEG" aria-hidden="true"></svg>
+      <p class="din" aria-hidden="true"><span>W0022 26 <b id="din-raw">378268</b> 00</span><span id="din-state">collected in pure blood v0.0.22</span></p>
+      <h1><svg role="img" aria-label="llama.blood"><use href="#wordmark"/></svg></h1>
+      <p class="lead">A language model engine with nothing in it to reject. It runs GGUF models on your CPU, and it is running one <a href="#drip">in this tab</a> right now.</p>
+    </div>
+    <div class="q q-type">
+      <p class="abo" aria-label="Type zero negative"><span class="zero" aria-hidden="true">0</span><span class="rh" aria-hidden="true">negative</span></p>
+      <dl class="zeros">
+        <div><dt>unsafe</dt><dd>0</dd></div>
+        <div><dt>host imports</dt><dd id="z-imports">0</dd></div>
+        <div><dt>allocations per token</dt><dd>0</dd></div>
+        <div><dt>c ffi in the core</dt><dd>0</dd></div>
+      </dl>
+      <p class="donor"><b>universal donor.</b> fits any host that can run <code>new WebAssembly.Instance(mod, {})</code></p>
+    </div>
+    <div class="q q-route">
+      <div class="tabs" role="tablist" aria-label="Route of administration">
+        <button role="tab" id="t-agent" aria-controls="p-route" aria-selected="true" data-route="agent">by agent</button>
+        <button role="tab" id="t-terminal" aria-controls="p-route" aria-selected="false" tabindex="-1" data-route="terminal">by terminal</button>
+        <button role="tab" id="t-tab" aria-controls="p-route" aria-selected="false" tabindex="-1" data-route="tab">by tab</button>
       </div>
+      <div class="route" id="p-route" role="tabpanel" aria-labelledby="t-agent"><pre id="route-text">Set up llama.blood from https://github.com/elberacasa/llama.blood
+Read AGENTS.md and README.md, install Blood v0.0.22, build
+target/llama-blood, then run a small GGUF with --stats and
+show me decode_allocs.</pre><button type="button" class="copy" id="route-copy">copy</button></div>
+    </div>
+    <div class="q q-live">
+      <p class="live" id="live" aria-hidden="true"><span class="live-seed"></span><span class="live-text"></span><i class="caret"></i></p>
+      <p class="live-foot"><svg aria-hidden="true"><use href="#drop"/></svg><span id="live-foot">waking up a 344 KB model</span></p>
+    </div>
+    <p class="caution"><b>caution</b> CPU and WebAssembly only, no GPU yet. Blood itself is pre-alpha.</p>
+  </div>
+  <svg class="ports" viewBox="0 0 220 74" aria-hidden="true"><path class="port" d="M46 0V34a8 8 0 0 0 16 0V0M158 0V34a8 8 0 0 0 16 0V0"/><path class="port port-fill" d="M96 0h28v40l-6 8v26h-16V48l-6-8Z"/></svg>
+</header>
 
-      <div class="hud-metrics" aria-label="Engine Telemetry">
-        <div class="hud-pill verified" title="Verified at compile time by Blood package capability rules">
-          <span class="mini-dot"></span>
-          <span>0 unsafe</span>
-        </div>
-        <div id="hud-imports" class="hud-pill verified" title="Verified live via WebAssembly.Module.imports(mod)">
-          <span class="mini-dot"></span>
-          <span>0 host imports</span>
-        </div>
-        <div id="hud-wasm-size" class="hud-pill" title="Freestanding wasm32-unknown-unknown binary size">
-          <span>WASM</span>
-          <strong>--</strong>
-        </div>
-        <div class="hud-pill" title="Prompt prefill throughput">
-          <span>PREFILL</span>
-          <strong id="hud-prefill">-- tok/s</strong>
-        </div>
-        <div class="hud-pill" title="Autoregressive decode throughput">
-          <span>DECODE</span>
-          <strong id="hud-decode">-- tok/s</strong>
-        </div>
-        <div id="hud-sparse" class="hud-pill verified hidden" title="Grammar-guided sparse lm_head: fraction of vocabulary matrix rows skipped">
-          <span class="mini-dot"></span>
-          <span>SPARSE</span>
-          <strong id="hud-sparse-val">--</strong>
-        </div>
-        <div class="hud-pill kv-pill" title="KV cache token position / context limit">
-          <span>KV</span>
-          <strong id="hud-kv">0 / --</strong>
-          <div class="kv-bar-track"><div id="hud-kv-bar" class="kv-bar-fill"></div></div>
-        </div>
+<main>
+<svg class="line" id="line" aria-hidden="true"><path class="line-tube"/><path class="line-bore"/><path class="line-blood"/><g class="line-drops"></g></svg>
+
+<section class="band drip" id="drip">
+  <div class="head">
+    <h2>it started before you did.</h2>
+    <p>A real language model came with this page: 260 thousand parameters, 344 KB. <span id="boot-line">Your browser compiled the engine and loaded the model in a few milliseconds.</span> It finishes a whole story faster than you can blink, so we let the words out one drop at a time.</p>
+  </div>
+  <div class="story">
+    <form id="story-form" class="opening">
+      <label for="opening">start it yourself</label>
+      <span class="opening-row"><input id="opening" type="text" maxlength="110" autocomplete="off" spellcheck="false" value="Once upon a time, there was a llama named Rosa."><button type="submit">drip</button></span>
+    </form>
+    <p class="story-text" id="story" aria-live="off"></p>
+  </div>
+  <div class="stand">
+    <canvas id="chamber" aria-hidden="true"></canvas>
+    <label class="clamp"><span class="clamp-name">roller clamp</span>
+      <input type="range" id="clamp" min="0" max="100" value="47" aria-describedby="clamp-out">
+      <output id="clamp-out">12 tokens a second</output></label>
+  </div>
+  <figure class="ecg">
+    <canvas id="ecg" role="img" aria-label="Two traces. Tokens beat once each. Memory growth stays flat at zero bytes."></canvas>
+    <figcaption>
+      <span><b id="ecg-tps">0</b> tok/s, engine speed</span>
+      <span><b id="ecg-ms">0</b> ms for the whole story</span>
+      <span><b id="ecg-heap">+0 B</b> wasm memory since the first token</span>
+      <span class="ecg-note">flatline. here, that is the good outcome.</span>
+    </figcaption>
+  </figure>
+</section>
+
+<section class="band spin" id="spin">
+  <div class="head">
+    <h2>spin it down.</h2>
+    <p>For every token, a language model scores its whole vocabulary. Qwen2.5 has 151,936 rows, and each dot below is one of them. Ask for JSON and nearly all of those rows are illegal, so llama.blood throws them out <em>before</em> doing the arithmetic.</p>
+  </div>
+  <div class="wall" id="wall">
+    <canvas id="cells" role="img" aria-label="A field of 151,936 dots, one per vocabulary row. Under a JSON Schema only a few remain."></canvas>
+    <div class="cell-tags" id="cell-tags" aria-hidden="true"></div>
+    <div class="cell-tip" id="cell-tip" hidden></div>
+  </div>
+  <div class="spin-panel">
+    <p class="spin-count"><b id="spin-n">151,936</b><span id="spin-of">rows to score</span></p>
+    <div class="spin-out">
+      <pre id="spin-json" aria-label="JSON written by the model, one token at a time"></pre>
+      <div class="spin-ctl"><button type="button" id="spin-play">spin</button><input type="range" id="spin-scrub" min="0" max="53" value="0" aria-label="Decode step"></div>
+      <p class="fine">Recorded from Qwen2.5-0.5B in this page's own llama.wasm. At all 53 steps the legal rows were checked against the engine's count. <a href="#bedside">Run it live</a>.</p>
+    </div>
+    <dl class="receipts">
+      <div><dt>Qwen2.5-0.5B in wasm</dt><dd><s>7.1</s> 10.9 <small>tok/s</small></dd></div>
+      <div><dt>Llama-3.2-1B on cpu</dt><dd><s>122.9</s> 138.5 <small>tok/s</small></dd></div>
+      <p>Obeying a schema is faster than having no rules.</p>
+    </dl>
+  </div>
+</section>
+
+<section class="band crossmatch" id="crossmatch">
+  <div class="head">
+    <h2>cross-match first.</h2>
+    <p>A small donor model guesses three tokens. The big patient model tests all three in one pass. A smooth well is a match. A clumped well is a reaction: rewind, take the patient's own token, carry on.</p>
+  </div>
+  <div class="plate-wrap">
+    <div class="plate" id="plate" role="list" aria-label="37 rounds of draft and verify"></div>
+    <div class="plate-read" id="plate-read" aria-live="off"></div>
+  </div>
+  <div class="lanes">
+    <figure class="lane"><figcaption><b>1.7B alone</b><span id="lane-a-n">0 passes</span></figcaption><pre id="lane-a"></pre></figure>
+    <figure class="lane lane-spec"><figcaption><b>1.7B with a 135M donor</b><span id="lane-b-n">0 passes</span></figcaption><pre id="lane-b"></pre></figure>
+  </div>
+  <div class="cross-foot">
+    <button type="button" id="cross-play">run it again</button>
+    <p class="fine">Every well is a real proposal from one recorded run: SmolLM2-1.7B with SmolLM2-135M, three guesses a round, 91 of 111 accepted. Both lanes play at one sixth speed, paced from the README receipts of 79.5 and 97.5 tok/s. The two outputs were compared byte for byte, and they are the same file.</p>
+  </div>
+</section>
+
+<section class="band source" id="source">
+  <div class="source-side">
+    <h2>read the whole thing.</h2>
+    <p>This is the transformer. All of it: Llama, Qwen and Mistral, attention, feed-forward, the lot. It is 128 lines, and a test fails if it ever passes 200.</p>
+    <svg class="heart" id="heart" viewBox="0 0 420 330" role="img" aria-label="One token circulating through the layers of the model"></svg>
+    <p class="organ" id="organ" aria-live="off"></p>
+    <p class="read-n"><b id="read-n">1</b> of 128 lines</p>
+  </div>
+  <pre class="code" id="code" tabindex="0" aria-label="core/transformer.blood"></pre>
+  <p class="source-end">that was all of it. <a href="https://github.com/elberacasa/llama.blood/blob/main/core/transformer.blood">core/transformer.blood</a></p>
+</section>
+
+<section class="band lab" id="lab">
+  <div class="head">
+    <h2>slower than llama.cpp. mostly.</h2>
+    <p>Five low flags and one high. We left them on the report, because an engine with no unsafe code, no BLAS and no C should have to show its numbers next to the best one there is.</p>
+  </div>
+  <div class="report">
+    <div class="report-top">
+      <p><span>specimen</span>llama.blood, built with Blood v0.0.22</p>
+      <p><span>host</span>Apple M5 Max, macOS arm64, 12 threads</p>
+      <p><span>reference</span>llama.cpp, CPU only (<code>-ngl 0</code>)</p>
+      <svg class="barcode" data-code="PP128 TG128" aria-hidden="true"></svg>
+    </div>
+    <div class="scroll"><table>
+      <caption>writing speed, tokens per second (tg128)</caption>
+      <thead><tr><th scope="col">test</th><th scope="col" class="num">result</th><th scope="col">flag</th><th scope="col" class="num">reference</th><th scope="col" class="gauge-h">against the reference</th></tr></thead>
+      <tbody id="lab-decode"></tbody>
+    </table></div>
+    <div class="scroll"><table class="lab-2">
+      <caption>other panels</caption>
+      <thead><tr><th scope="col">test</th><th scope="col" class="num">reading, tok/s (pp128)</th><th scope="col" class="num">model load (mmap)</th><th scope="col" class="num">allocations while decoding</th></tr></thead>
+      <tbody id="lab-prefill"></tbody>
+    </table></div>
+    <div class="scroll"><table class="lab-2">
+      <caption>in the browser (V8, one core)</caption>
+      <thead><tr><th scope="col">test</th><th scope="col" class="num">reading</th><th scope="col" class="num">writing</th><th scope="col" class="num">peak wasm memory</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">SmolLM2-135M Q8_0</th><td class="num">58.0</td><td class="num">34.6</td><td class="num">191 MiB</td></tr>
+        <tr><th scope="row">Qwen2.5-0.5B Q4_K_M</th><td class="num">19.6</td><td class="num">7.1</td><td class="num">411 MiB</td></tr>
+        <tr><th scope="row">Qwen2.5-0.5B Q4_K_M, JSON Schema</th><td class="num"></td><td class="num">10.9</td><td class="num">411 MiB</td></tr>
+      </tbody>
+    </table></div>
+    <p class="report-note"><b>H</b> is SmolLM2-1.7B with its 135M donor. The reference ran without a draft model, so that row shows what the donor buys, not a like-for-like win. Reproduce the report with <code>./scripts/demo.sh</code> and <code>bench/run_bench.sh</code>.</p>
+  </div>
+</section>
+
+<section class="band bedside" id="bedside">
+  <div class="bed-head">
+    <h2>the bedside.</h2>
+    <p>Hang a bag and talk to it. The weights go from Hugging Face or your disk into this tab, and nothing you type leaves it.</p>
+  </div>
+  <div class="rack" id="rack" role="group" aria-label="Models"></div>
+  <div class="monitor">
+    <div class="vitals">
+      <p><span>writing</span><b id="v-decode">0</b><small>tok/s</small></p>
+      <p><span>reading</span><b id="v-prefill">0</b><small>tok/s</small></p>
+      <p><span>rows skipped</span><b id="v-sparse">0</b><small>%</small></p>
+      <p><span>memory of this chat</span><b id="v-kv">0</b><small id="v-ctx">of 0 tokens</small></p>
+      <canvas id="v-trace" aria-hidden="true"></canvas>
+    </div>
+    <div class="chat">
+      <div class="chat-log" id="log" role="log" aria-label="Conversation"></div>
+      <form class="composer" id="composer">
+        <textarea id="prompt" rows="1" aria-label="Message" placeholder="Hang a bag to begin" disabled></textarea>
+        <button id="send" type="submit" disabled>send</button>
+      </form>
+      <div class="chat-foot"><span id="bed-status" role="status">starting the engine</span><span class="chat-acts"><button type="button" id="replay" disabled>replay</button><button type="button" id="reset" disabled>clear chat</button></span></div>
+    </div>
+    <div class="orders">
+      <div class="tabs tabs-dark" role="tablist" aria-label="Output rules">
+        <button role="tab" data-mode="free" aria-selected="true" aria-controls="order-free" id="m-free">free text</button>
+        <button role="tab" data-mode="json" aria-selected="false" tabindex="-1" aria-controls="order-json" id="m-json">json schema</button>
+        <button role="tab" data-mode="regex" aria-selected="false" tabindex="-1" aria-controls="order-regex" id="m-regex">regex</button>
       </div>
-
-      <div class="hud-actions">
-        <button id="btn-drawer-toggle" class="icon-btn" aria-expanded="false" title="Sampler & System Controls">
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
-            <path d="M2 4h12M2 8h12M2 12h12"/>
-            <circle cx="5.5" cy="4" r="1.5" fill="currentColor"/>
-            <circle cx="10.5" cy="8" r="1.5" fill="currentColor"/>
-            <circle cx="6.5" cy="12" r="1.5" fill="currentColor"/>
-          </svg>
-          <span>Sampler</span>
-        </button>
+      <div id="order-free" role="tabpanel" aria-labelledby="m-free"><p class="order-note">No rules. The model scores its whole vocabulary for every token.</p></div>
+      <div id="order-json" role="tabpanel" aria-labelledby="m-json" hidden>
+        <div class="chips" id="json-chips"></div>
+        <textarea id="schema" class="code-in" spellcheck="false" aria-label="JSON Schema"></textarea>
+        <p class="order-note">The schema fixes the shape. The facts are still up to the model.</p>
+        <p class="order-foot"><span id="json-status">ready</span><button type="button" id="json-fill">use its example prompt</button></p>
       </div>
-    </header>
-
-    <!-- Main 3-Pane Workspace -->
-    <div class="workspace">
-      <!-- Left Rail: Model Loader + Constrained Decoding -->
-      <aside id="left-rail" class="rail">
-        <section class="rail-section">
-          <div class="section-head">
-            <span class="section-title">Model Weights (GGUF)</span>
-            <label title="Maximum KV cache sequence length">
-              <select id="ctx-select" class="inline-select">
-                <option value="512">ctx 512</option>
-                <option value="1024">ctx 1024</option>
-                <option value="2048" selected>ctx 2048</option>
-                <option value="4096">ctx 4096</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="model-cards">
-            <button
-              class="model-card"
-              data-model-url="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"
-              data-model-label="SmolLM2-135M-Instruct-Q4_K_M.gguf"
-              data-model-size="~105 MB"
-            >
-              <div class="model-card-top">
-                <span class="model-card-name">SmolLM2-135M · Q4_K_M</span>
-                <span class="badge" data-cache-badge>~105 MB</span>
-              </div>
-              <div class="model-card-sub">
-                <span>4-bit K-quant · Fastest download</span>
-                <span>HF CDN</span>
-              </div>
-            </button>
-
-            <button
-              class="model-card"
-              data-model-url="https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf"
-              data-model-label="SmolLM2-135M-Instruct-Q8_0.gguf"
-              data-model-size="~145 MB"
-            >
-              <div class="model-card-top">
-                <span class="model-card-name">SmolLM2-135M · Q8_0</span>
-                <span class="badge" data-cache-badge>~145 MB</span>
-              </div>
-              <div class="model-card-sub">
-                <span>8-bit symmetric · High fidelity</span>
-                <span>HF CDN</span>
-              </div>
-            </button>
-
-            <button
-              class="model-card"
-              data-model-url="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf"
-              data-model-label="qwen2.5-0.5b-instruct-q4_k_m.gguf"
-              data-model-size="~379 MB"
-            >
-              <div class="model-card-top">
-                <span class="model-card-name">Qwen2.5-0.5B · Q4_K_M</span>
-                <span class="badge" data-cache-badge>~379 MB</span>
-              </div>
-              <div class="model-card-sub">
-                <span>4-bit K-quant · Strong JSON &amp; coding</span>
-                <span>HF CDN</span>
-              </div>
-            </button>
-
-            <button
-              class="model-card"
-              data-model-url="https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf"
-              data-model-label="Qwen3-0.6B-Q8_0.gguf"
-              data-model-size="~610 MB"
-            >
-              <div class="model-card-top">
-                <span class="model-card-name">Qwen3-0.6B · Q8_0</span>
-                <span class="badge" data-cache-badge>~610 MB</span>
-              </div>
-              <div class="model-card-sub">
-                <span>8-bit · QK-RMSNorm · Thinking-ready</span>
-                <span>HF CDN</span>
-              </div>
-            </button>
-          </div>
-
-          <div id="dropzone" class="dropzone" role="button" tabindex="0">
-            <input id="file-input" type="file" accept=".gguf" class="hidden">
-            <div class="dropzone-label">Drop local .gguf or browse</div>
-            <div class="dropzone-sub">Llama 3 · Qwen2.5 · Qwen3 · SmolLM2 · Mistral (100% local)</div>
-          </div>
-
-          <div id="progress-box" class="progress-box hidden">
-            <div class="progress-row">
-              <span id="progress-phase">Downloading...</span>
-              <span id="progress-pct">0%</span>
-            </div>
-            <div class="progress-bar"><div id="progress-fill" class="progress-fill"></div></div>
-            <div class="progress-row">
-              <span id="progress-bytes" style="color: var(--text-secondary)">0 MB</span>
-              <button id="btn-cancel-dl" class="link-btn danger">Cancel</button>
-            </div>
-          </div>
-
-          <div id="model-meta" class="model-meta hidden">
-            <div class="meta-title-row">
-              <span id="meta-name" class="meta-name">--</span>
-              <span id="meta-fmt" class="badge crimson">--</span>
-            </div>
-            <div class="meta-grid">
-              <div class="meta-cell"><span>Arch</span><span id="meta-arch">--</span></div>
-              <div class="meta-cell"><span>Layers</span><span id="meta-layers">--</span></div>
-              <div class="meta-cell"><span>Embd</span><span id="meta-embd">--</span></div>
-              <div class="meta-cell"><span>Heads</span><span id="meta-heads">--</span></div>
-              <div class="meta-cell"><span>Vocab</span><span id="meta-vocab">--</span></div>
-              <div class="meta-cell"><span>Load</span><span id="meta-load">--</span></div>
-            </div>
-            <div class="meta-footer">
-              <button id="btn-clear-cache" class="link-btn" title="Remove cached HuggingFace weights from browser storage">Clear Cache</button>
-              <button id="btn-unload" class="link-btn danger">Unload</button>
-            </div>
-          </div>
-        </section>
-
-        <!-- Constrained Decoding Controls -->
-        <section class="rail-section">
-          <div class="section-head">
-            <span class="section-title">Constrained Decoding</span>
-            <span id="constraint-badge" class="badge">OFF</span>
-          </div>
-
-          <div class="segmented" role="tablist" aria-label="Decoding Mode">
-            <button class="seg-btn active" data-mode="free" role="tab" aria-selected="true">Free Chat</button>
-            <button class="seg-btn" data-mode="json" role="tab" aria-selected="false">JSON Schema</button>
-            <button class="seg-btn" data-mode="regex" role="tab" aria-selected="false">Regex</button>
-          </div>
-
-          <!-- Mode: Free -->
-          <div id="panel-free" class="constraint-body">
-            <div class="constraint-note">
-              Unconstrained multi-turn chat running in a zero-allocation WebAssembly forward pass with persistent F16 KV cache across turns.
-            </div>
-          </div>
-
-          <!-- Mode: JSON Schema -->
-          <div id="panel-json" class="constraint-body hidden">
-            <div class="preset-row" id="json-presets">
-              <button class="preset-chip active" data-preset="person">Person Extractor</button>
-              <button class="preset-chip" data-preset="tool">Tool Call</button>
-              <button class="preset-chip" data-preset="sentiment">Sentiment</button>
-            </div>
-            <textarea id="schema-editor" class="code-editor" spellcheck="false" aria-label="JSON Schema"></textarea>
-            <div class="compile-bar">
-              <span id="json-compile-status" class="compile-status">Ready</span>
-              <button id="btn-fill-json-prompt" class="link-btn">Fill example prompt</button>
-            </div>
-          </div>
-
-          <!-- Mode: Regex -->
-          <div id="panel-regex" class="constraint-body hidden">
-            <div class="preset-row" id="regex-presets">
-              <button class="preset-chip active" data-preset="yesno">Yes / No</button>
-              <button class="preset-chip" data-preset="date">ISO Date</button>
-              <button class="preset-chip" data-preset="semver">SemVer</button>
-              <button class="preset-chip" data-preset="hex">Hex Color</button>
-            </div>
-            <input id="regex-editor" type="text" class="code-editor single-line" spellcheck="false" aria-label="Regular Expression">
-            <div class="compile-bar">
-              <span id="regex-compile-status" class="compile-status">Ready</span>
-              <button id="btn-fill-regex-prompt" class="link-btn">Fill example prompt</button>
-            </div>
-            <div class="helper-hint">
-              Precomputed-closure Thompson bitset NFA masks every token logit before sampling with zero decode allocations.
-            </div>
-          </div>
-        </section>
-      </aside>
-
-      <!-- Center Interactive Streaming Chat Stage -->
-      <main class="stage">
-        <div class="stage-bar">
-          <div class="stage-mode">
-            <span id="stage-mode-label">Free Chat · Multi-turn KV Cache</span>
-          </div>
-          <div class="stage-controls">
-            <button id="btn-replay" class="icon-btn" disabled title="Replay the last prompt with the current deterministic seed">
-              Replay
-            </button>
-            <button id="btn-reset" class="icon-btn" disabled title="Clear chat and reset KV cache (keeps weights loaded)">
-              Reset
-            </button>
-          </div>
-        </div>
-
-        <div id="messages" class="messages">
-          <div id="messages-inner" class="messages-inner">
-            <div id="empty-state" class="empty-state">
-              <div class="empty-kicker">Freestanding WebAssembly · Pure Blood</div>
-              <h1 class="empty-title">Run GGUF LLMs right inside your browser</h1>
-              <p class="empty-desc">
-                Zero <code>unsafe</code>, zero host imports, zero server calls. Load a preset on the left (streamed straight into WASM and cached in Browser Cache API) or drag any Llama 3, Qwen2.5, Qwen3, SmolLM2, or Mistral <code>.gguf</code> file onto this window.
-              </p>
-              <div class="starter-grid">
-                <button class="starter-btn" data-starter-mode="free" data-starter-prompt="Explain how WebAssembly SIMD speeds up quantized matrix multiplication in three concise bullet points.">
-                  <div>
-                    <div class="starter-title">Free Chat · Explain WASM SIMD Matvec</div>
-                    <div class="starter-sub">Multi-turn streaming with warm F16 KV cache</div>
-                  </div>
-                  <span class="badge">Free</span>
-                </button>
-                <button class="starter-btn" data-starter-mode="json" data-starter-preset="person" data-starter-prompt="Ada Lovelace is 36 years old, works as a mathematician, and lives in London.">
-                  <div>
-                    <div class="starter-title">JSON Schema · Person Extractor</div>
-                    <div class="starter-sub">Guaranteed schema-valid JSON via PDA logit masking</div>
-                  </div>
-                  <span class="badge crimson">JSON</span>
-                </button>
-                <button class="starter-btn" data-starter-mode="json" data-starter-preset="tool" data-starter-prompt="Check the current weather in Tokyo, limit 1 result, not urgent.">
-                  <div>
-                    <div class="starter-title">JSON Schema · Deterministic Tool Call</div>
-                    <div class="starter-sub">Strict enum + nested object arguments</div>
-                  </div>
-                  <span class="badge crimson">JSON</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="composer-wrap">
-          <div class="composer">
-            <textarea
-              id="prompt-input"
-              rows="1"
-              placeholder="Load a model on the left, then ask anything..."
-              disabled
-            ></textarea>
-            <button id="btn-send" class="send-btn" disabled>Send</button>
-          </div>
-          <div class="composer-meta">
-            <span id="composer-hint">Enter to send · Shift+Enter for newline</span>
-            <span id="composer-seed">seed 42 · temp 0.70</span>
-          </div>
-        </div>
-      </main>
-
-      <!-- Right Collapsible Sampler Controls Drawer -->
-      <aside id="sampler-drawer" class="drawer collapsed" aria-label="Sampler Controls">
-        <div class="drawer-section">
-          <div class="section-head">
-            <span class="section-title">Sampling Parameters</span>
-            <button id="btn-sampler-defaults" class="link-btn">Defaults</button>
-          </div>
-
-          <div class="control-group">
-            <div class="control-label">
-              <span>Temperature</span>
-              <span id="val-temp" class="control-val">0.70</span>
-            </div>
-            <input id="rng-temp" type="range" min="0" max="2" step="0.05" value="0.7">
-          </div>
-
-          <div class="control-group">
-            <div class="control-label">
-              <span>Top-K</span>
-              <span id="val-topk" class="control-val">40</span>
-            </div>
-            <input id="rng-topk" type="range" min="1" max="100" step="1" value="40">
-          </div>
-
-          <div class="control-group">
-            <div class="control-label">
-              <span>Top-P</span>
-              <span id="val-topp" class="control-val">0.90</span>
-            </div>
-            <input id="rng-topp" type="range" min="0.1" max="1" step="0.05" value="0.9">
-          </div>
-
-          <div class="control-group">
-            <div class="control-label">
-              <span>Min-P</span>
-              <span id="val-minp" class="control-val">0.05</span>
-            </div>
-            <input id="rng-minp" type="range" min="0" max="0.5" step="0.01" value="0.05">
-          </div>
-
-          <div class="control-group">
-            <div class="control-label">
-              <span>Repeat Penalty</span>
-              <span id="val-rep" class="control-val">1.10</span>
-            </div>
-            <input id="rng-rep" type="range" min="1" max="1.5" step="0.05" value="1.1">
-          </div>
-
-          <div class="control-group">
-            <div class="control-label">
-              <span>Max Tokens</span>
-              <span id="val-maxtok" class="control-val">256</span>
-            </div>
-            <input id="rng-maxtok" type="range" min="32" max="1024" step="32" value="256">
-          </div>
-        </div>
-
-        <div class="drawer-section">
-          <div class="section-head">
-            <span class="section-title">Deterministic Replay</span>
-          </div>
-          <div class="control-group">
-            <div class="control-label">
-              <span>SplitMix64 Seed</span>
-            </div>
-            <div class="seed-row">
-              <input id="inp-seed" type="number" class="text-input" min="0" step="1" value="42">
-              <button id="btn-rand-seed" class="icon-btn" title="Pick a random seed">Random</button>
-            </div>
-            <div class="helper-hint">
-              Fixed seed guarantees bit-identical output across resets and replays on any browser.
-            </div>
-          </div>
-        </div>
-
-        <div class="drawer-section">
-          <div class="section-head">
-            <span class="section-title">System Prompt</span>
-            <button id="btn-sys-default" class="link-btn">Reset</button>
-          </div>
-          <textarea id="sys-prompt" class="sys-textarea">You are a concise, accurate engineering assistant.</textarea>
-          <div class="helper-hint">
-            Formatted automatically using the model's detected chat template (ChatML, Llama 3, Mistral, or Raw).
-          </div>
-        </div>
-      </aside>
+      <div id="order-regex" role="tabpanel" aria-labelledby="m-regex" hidden>
+        <div class="chips" id="regex-chips"></div>
+        <input id="regex" class="code-in" spellcheck="false" aria-label="Regular expression">
+        <p class="order-foot"><span id="regex-status">ready</span><button type="button" id="regex-fill">use its example prompt</button></p>
+      </div>
+      <details class="dose"><summary>dosage</summary>
+        <div class="dials" id="dials"></div>
+        <p class="dial"><label for="seed">seed</label><span class="seed"><input id="seed" type="number" min="0" step="1" value="42"><button type="button" id="seed-rand">random</button></span></p>
+        <p class="dial"><label for="ctx">context</label><select id="ctx"><option>512</option><option>1024</option><option selected>2048</option><option>4096</option></select></p>
+        <p class="dial dial-sys"><label for="system">system prompt</label><textarea id="system" rows="3">You are a concise, accurate engineering assistant.</textarea></p>
+        <p class="order-foot"><button type="button" id="dose-reset">restore defaults</button><button type="button" id="cache-clear">delete stored models</button><button type="button" id="unload" disabled>take the bag down</button></p>
+      </details>
     </div>
   </div>
+  <input type="file" id="file" accept=".gguf" hidden>
+</section>
 
-  <!-- Full-window drag-and-drop overlay -->
-  <div id="window-drop" class="window-drop-overlay">
-    <div class="window-drop-card">
-      <h3>Drop GGUF Model to Load Locally</h3>
-      <p>Runs 100% inside your browser's WebAssembly worker — zero bytes leave your machine.</p>
-    </div>
+<section class="band leaflet" id="scope">
+  <h2>contraindications</h2>
+  <div class="leaflet-cols">
+    <div><h3>Do not use if you need</h3><ul><li>a GPU. No Metal, CUDA or WebGPU yet.</li><li>mixture-of-experts, Gemma, Phi or vision models.</li><li>Q2_K, Q3_K or IQ quants.</li><li>many users on one server. <code>serve</code> has a single slot.</li><li>production. Blood is pre-alpha at v0.0.22, and so are we.</li></ul></div>
+    <div><h3>Indicated for</h3><ul><li>Llama 2, 3 and 3.2, Qwen2, Qwen2.5, Qwen3, SmolLM2, Mistral.</li><li>Nine types: F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K.</li><li>JSON Schema and regex output that cannot be malformed.</li><li>Draft models that speed up a big one without changing a byte.</li><li>An OpenAI-style server on your own machine.</li></ul></div>
+    <div><h3>Side effects</h3><ul><li>Reading a transformer in one sitting.</li><li>Opening the network tab to check. <span id="net-proof">This page has only talked to its own server.</span></li></ul></div>
   </div>
-
-  <script type="module">
-    const JSON_PRESETS = {
-      person: {
-        schema: JSON.stringify({
-          type: 'object',
-          properties: {
-            name: { type: 'string' },
-            age: { type: 'integer' },
-            city: { type: 'string' },
-            occupation: { type: 'string' },
-          },
-          required: ['name', 'age', 'city', 'occupation'],
-          additionalProperties: false,
-        }, null, 2),
-        prompt: 'Ada Lovelace is 36 years old, works as a mathematician, and lives in London.',
-      },
-      tool: {
-        schema: JSON.stringify({
-          type: 'object',
-          properties: {
-            tool: { enum: ['get_weather', 'search_docs', 'run_sql'] },
-            arguments: {
-              type: 'object',
-              properties: {
-                query: { type: 'string' },
-                limit: { type: 'integer' },
-              },
-              required: ['query'],
-              additionalProperties: false,
-            },
-            urgent: { type: 'boolean' },
-          },
-          required: ['tool', 'arguments', 'urgent'],
-          additionalProperties: false,
-        }, null, 2),
-        prompt: 'Check the current weather in Tokyo, limit 1 result, not urgent.',
-      },
-      sentiment: {
-        schema: JSON.stringify({
-          type: 'object',
-          properties: {
-            sentiment: { enum: ['positive', 'neutral', 'negative'] },
-            confidence: { type: 'number' },
-            summary: { type: 'string' },
-          },
-          required: ['sentiment', 'confidence', 'summary'],
-          additionalProperties: false,
-        }, null, 2),
-        prompt: 'The new compiler is ridiculously fast and produces tiny zero-import WebAssembly binaries!',
-      },
-    };
-
-    const REGEX_PRESETS = {
-      yesno: {
-        pattern: '(yes|no)',
-        prompt: 'Is Paris the capital of France? Answer yes or no.',
-      },
-      date: {
-        pattern: '(19|20)[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])',
-        prompt: 'What date did Apollo 11 land on the Moon? Reply with YYYY-MM-DD.',
-      },
-      semver: {
-        pattern: '[0-9]+\\.[0-9]+\\.[0-9]+',
-        prompt: 'Suggest a semantic version number for a first stable release.',
-      },
-      hex: {
-        pattern: '#[0-9a-f]{6}',
-        prompt: 'Give a crimson red CSS hex color code.',
-      },
-    };
-
-    const DEFAULT_SYSTEM = 'You are a concise, accurate engineering assistant.';
-
-    // ── DOM References ───────────────────────────────────────────────────────
-    const $ = (id) => document.getElementById(id);
-    const statusDot = $('status-dot');
-    const hudImports = $('hud-imports');
-    const hudWasmSize = $('hud-wasm-size');
-    const hudPrefill = $('hud-prefill');
-    const hudDecode = $('hud-decode');
-    const hudSparse = $('hud-sparse');
-    const hudSparseVal = $('hud-sparse-val');
-    const hudKv = $('hud-kv');
-    const hudKvBar = $('hud-kv-bar');
-
-    const leftRail = $('left-rail');
-    const samplerDrawer = $('sampler-drawer');
-    const btnDrawerToggle = $('btn-drawer-toggle');
-    const btnRailToggle = $('btn-rail-toggle');
-
-    const ctxSelect = $('ctx-select');
-    const modelCards = [...document.querySelectorAll('.model-card')];
-    const dropzone = $('dropzone');
-    const fileInput = $('file-input');
-    const windowDrop = $('window-drop');
-
-    const progressBox = $('progress-box');
-    const progressPhase = $('progress-phase');
-    const progressPct = $('progress-pct');
-    const progressFill = $('progress-fill');
-    const progressBytes = $('progress-bytes');
-    const btnCancelDl = $('btn-cancel-dl');
-
-    const modelMeta = $('model-meta');
-    const metaName = $('meta-name');
-    const metaFmt = $('meta-fmt');
-    const metaArch = $('meta-arch');
-    const metaLayers = $('meta-layers');
-    const metaEmbd = $('meta-embd');
-    const metaHeads = $('meta-heads');
-    const metaVocab = $('meta-vocab');
-    const metaLoad = $('meta-load');
-    const btnClearCache = $('btn-clear-cache');
-    const btnUnload = $('btn-unload');
-
-    const segBtns = [...document.querySelectorAll('.seg-btn')];
-    const constraintBadge = $('constraint-badge');
-    const panelFree = $('panel-free');
-    const panelJson = $('panel-json');
-    const panelRegex = $('panel-regex');
-    const schemaEditor = $('schema-editor');
-    const regexEditor = $('regex-editor');
-    const jsonCompileStatus = $('json-compile-status');
-    const regexCompileStatus = $('regex-compile-status');
-    const stageModeLabel = $('stage-mode-label');
-
-    const messagesEl = $('messages');
-    const messagesInner = $('messages-inner');
-    const emptyState = $('empty-state');
-    const promptInput = $('prompt-input');
-    const btnSend = $('btn-send');
-    const btnReset = $('btn-reset');
-    const btnReplay = $('btn-replay');
-    const composerSeed = $('composer-seed');
-
-    const rngTemp = $('rng-temp');
-    const rngTopK = $('rng-topk');
-    const rngTopP = $('rng-topp');
-    const rngMinP = $('rng-minp');
-    const rngRep = $('rng-rep');
-    const rngMaxTok = $('rng-maxtok');
-    const inpSeed = $('inp-seed');
-    const sysPrompt = $('sys-prompt');
-
-    // ── App State ────────────────────────────────────────────────────────────
-    let wasmReady = false;
-    let modelLoaded = false;
-    let modelInfo = null;
-    let activeModelUrl = null;
-    let isLoadingModel = false;
-    let isGenerating = false;
-
-    let mode = 'free'; // 'free' | 'json' | 'regex'
-    let currentJsonPreset = 'person';
-    let currentRegexPreset = 'yesno';
-    let lastUserPrompt = '';
-    let turnCounter = 0;
-    const turns = new Map();
-
-    schemaEditor.value = JSON_PRESETS.person.schema;
-    regexEditor.value = REGEX_PRESETS.yesno.pattern;
-
-    // ── Helpers ──────────────────────────────────────────────────────────────
-    function fmtMB(bytes) {
-      return `${(bytes / 1048576).toFixed(1)} MB`;
-    }
-    function fmtKB(bytes) {
-      return `${(bytes / 1024).toFixed(1)} KB`;
-    }
-    function escapeHtml(s) {
-      return s
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-    }
-    function highlightJson(raw) {
-      const parsed = JSON.parse(raw);
-      const pretty = JSON.stringify(parsed, null, 2);
-      const escaped = escapeHtml(pretty);
-      return escaped.replace(
-        /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
-        (match) => {
-          if (/^"/.test(match)) {
-            if (/:$/.test(match)) {
-              return `<span class="j-key">${match.slice(0, -1)}</span>:`;
-            }
-            return `<span class="j-str">${match}</span>`;
-          }
-          if (/true|false/.test(match)) return `<span class="j-bool">${match}</span>`;
-          if (/null/.test(match)) return `<span class="j-null">${match}</span>`;
-          return `<span class="j-num">${match}</span>`;
-        }
-      );
-    }
-
-    function getSampler() {
-      return {
-        temp: parseFloat(rngTemp.value),
-        topK: parseInt(rngTopK.value, 10),
-        topP: parseFloat(rngTopP.value),
-        minP: parseFloat(rngMinP.value),
-        repeatPenalty: parseFloat(rngRep.value),
-        maxTokens: parseInt(rngMaxTok.value, 10),
-        seed: Math.max(0, parseInt(inpSeed.value, 10) || 0),
-      };
-    }
-
-    function getConstraint() {
-      if (mode === 'json') return { kind: 1, spec: schemaEditor.value.trim() };
-      if (mode === 'regex') return { kind: 2, spec: regexEditor.value.trim() };
-      return { kind: 0, spec: '' };
-    }
-
-    function getEffectiveSystemPrompt() {
-      const base = sysPrompt.value.trim();
-      if (mode === 'json') {
-        return `${base}\nOutput ONLY a single JSON value strictly matching this JSON Schema:\n${schemaEditor.value.trim()}`;
-      }
-      if (mode === 'regex') {
-        return `${base}\nOutput ONLY text strictly matching the regular expression: ${regexEditor.value.trim()}`;
-      }
-      return base;
-    }
-
-    function updateKvHud(pos, ctx) {
-      if (!ctx) {
-        hudKv.textContent = '0 / --';
-        hudKvBar.style.width = '0%';
-        return;
-      }
-      hudKv.textContent = `${pos} / ${ctx}`;
-      const pct = Math.min(100, (pos / ctx) * 100);
-      hudKvBar.style.width = `${pct.toFixed(1)}%`;
-    }
-
-    function updateUiState() {
-      const canSend = wasmReady && modelLoaded && !isLoadingModel;
-      promptInput.disabled = !canSend;
-      promptInput.placeholder = !wasmReady
-        ? 'Initializing freestanding WebAssembly runtime...'
-        : !modelLoaded
-        ? 'Load a model on the left (or drop a .gguf) to start...'
-        : mode === 'json'
-        ? 'Enter text to extract as schema-valid JSON...'
-        : mode === 'regex'
-        ? 'Enter prompt for regex-constrained output...'
-        : 'Message llama.blood...';
-
-      btnReset.disabled = !modelLoaded || isLoadingModel;
-      btnReplay.disabled = !modelLoaded || isLoadingModel || isGenerating || !lastUserPrompt;
-
-      if (isGenerating) {
-        btnSend.disabled = false;
-        btnSend.classList.add('stop-mode');
-        btnSend.innerHTML = `<svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect width="10" height="10" rx="1.5"/></svg><span>Stop</span>`;
-        statusDot.dataset.state = 'generating';
-      } else {
-        btnSend.disabled = !canSend || !promptInput.value.trim();
-        btnSend.classList.remove('stop-mode');
-        btnSend.textContent = 'Send';
-        statusDot.dataset.state = isLoadingModel ? 'loading' : modelLoaded ? 'ready' : wasmReady ? 'idle' : 'loading';
-      }
-
-      for (const card of modelCards) {
-        card.disabled = !wasmReady || isLoadingModel || isGenerating;
-        card.classList.toggle('loaded', modelLoaded && card.dataset.modelUrl === activeModelUrl);
-      }
-
-      const s = getSampler();
-      composerSeed.textContent = `seed ${s.seed} · ${s.temp === 0 ? 'greedy' : `temp ${s.temp.toFixed(2)}`}`;
-    }
-
-    function updateStageModeLabel() {
-      if (mode === 'json') {
-        stageModeLabel.textContent = 'JSON Schema · Sparse lm_head + Zero-Alloc PDA';
-        constraintBadge.textContent = 'JSON';
-        constraintBadge.className = 'badge crimson';
-        hudSparse.classList.remove('hidden');
-        hudSparseVal.textContent = 'ready';
-      } else if (mode === 'regex') {
-        stageModeLabel.textContent = 'Regex · Sparse lm_head + Bitset NFA';
-        constraintBadge.textContent = 'REGEX';
-        constraintBadge.className = 'badge crimson';
-        hudSparse.classList.remove('hidden');
-        hudSparseVal.textContent = 'ready';
-      } else {
-        stageModeLabel.textContent = 'Free Chat · Multi-turn KV Cache';
-        constraintBadge.textContent = 'OFF';
-        constraintBadge.className = 'badge';
-        hudSparse.classList.add('hidden');
-      }
-    }
-
-    function setMode(nextMode) {
-      mode = nextMode;
-      for (const b of segBtns) {
-        const active = b.dataset.mode === mode;
-        b.classList.toggle('active', active);
-        b.setAttribute('aria-selected', String(active));
-      }
-      panelFree.classList.toggle('hidden', mode !== 'free');
-      panelJson.classList.toggle('hidden', mode !== 'json');
-      panelRegex.classList.toggle('hidden', mode !== 'regex');
-      updateStageModeLabel();
-      updateUiState();
-      syncConstraintToWorker();
-    }
-
-    let constraintDebounce = null;
-    function syncConstraintToWorker(immediate = false) {
-      clearTimeout(constraintDebounce);
-      const run = () => {
-        const c = getConstraint();
-        if (c.kind === 1) {
-          try {
-            JSON.parse(c.spec);
-          } catch (e) {
-            jsonCompileStatus.textContent = `JSON syntax error`;
-            jsonCompileStatus.className = 'compile-status err';
-            return;
-          }
-        }
-        if (c.kind === 2 && !c.spec) {
-          regexCompileStatus.textContent = 'Enter a regex pattern';
-          regexCompileStatus.className = 'compile-status err';
-          return;
-        }
-        if (wasmReady && modelLoaded && !isGenerating) {
-          worker.postMessage({ type: 'set_constraint', kind: c.kind, spec: c.spec });
-        } else if (c.kind === 1) {
-          jsonCompileStatus.textContent = 'Valid JSON (compiles on load)';
-          jsonCompileStatus.className = 'compile-status ok';
-        } else if (c.kind === 2) {
-          regexCompileStatus.textContent = 'Ready (compiles on load)';
-          regexCompileStatus.className = 'compile-status ok';
-        }
-      };
-      if (immediate) run();
-      else constraintDebounce = setTimeout(run, 180);
-    }
-
-    function scrollBottom() {
-      messagesEl.scrollTop = messagesEl.scrollHeight;
-    }
-
-    function appendUserBubble(text) {
-      emptyState.classList.add('hidden');
-      const el = document.createElement('div');
-      el.className = 'msg user';
-      el.innerHTML = `
-        <div class="msg-head"><span class="msg-role">User</span></div>
-        <div class="msg-body"></div>
-      `;
-      el.querySelector('.msg-body').textContent = text;
-      messagesInner.appendChild(el);
-      scrollBottom();
-    }
-
-    function appendAssistantTurn(turnId, isConstrained, seed) {
-      emptyState.classList.add('hidden');
-      const el = document.createElement('div');
-      el.className = `msg assistant${isConstrained ? ' constrained' : ''}`;
-      el.innerHTML = `
-        <div class="msg-head">
-          <span class="msg-role">llama.blood</span>
-          <span class="turn-badge"></span>
-        </div>
-        <div class="msg-body"><span class="stream-cursor"></span></div>
-        <div class="msg-foot">
-          <span class="turn-stats">Prefilling prompt...</span>
-          <span class="turn-actions"></span>
-        </div>
-      `;
-      messagesInner.appendChild(el);
-      scrollBottom();
-      const state = {
-        el,
-        body: el.querySelector('.msg-body'),
-        badge: el.querySelector('.turn-badge'),
-        stats: el.querySelector('.turn-stats'),
-        actions: el.querySelector('.turn-actions'),
-        text: '',
-        mode,
-        seed,
-        promptTokens: 0,
-        prefillTokPerSec: 0,
-      };
-      turns.set(turnId, state);
-      return state;
-    }
-
-    function appendErrorBanner(message) {
-      emptyState.classList.add('hidden');
-      const el = document.createElement('div');
-      el.className = 'msg error';
-      el.innerHTML = `
-        <div class="msg-head"><span class="msg-role">Runtime</span></div>
-        <div class="msg-body"></div>
-      `;
-      el.querySelector('.msg-body').textContent = message;
-      messagesInner.appendChild(el);
-      scrollBottom();
-    }
-
-    function sendPrompt(rawText, forceReset = false) {
-      const text = rawText.trim();
-      if (!text || !modelLoaded || isGenerating) return;
-
-      lastUserPrompt = text;
-      promptInput.value = '';
-      promptInput.style.height = 'auto';
-
-      const turnId = ++turnCounter;
-      const sampler = getSampler();
-      const constraint = getConstraint();
-      appendUserBubble(text);
-      appendAssistantTurn(turnId, constraint.kind !== 0, sampler.seed);
-
-      isGenerating = true;
-      updateUiState();
-
-      worker.postMessage({
-        type: 'generate',
-        turnId,
-        userText: text,
-        systemText: getEffectiveSystemPrompt(),
-        sampler,
-        constraint,
-        forceReset,
-      });
-    }
-
-    // ── Worker Setup ─────────────────────────────────────────────────────────
-    const worker = new Worker('./worker.js', { type: 'module' });
-
-    function updateCacheBadges(cachedUrls) {
-      const set = new Set(cachedUrls || []);
-      for (const card of modelCards) {
-        const badge = card.querySelector('[data-cache-badge]');
-        if (!badge) continue;
-        if (set.has(card.dataset.modelUrl)) {
-          badge.textContent = 'Cached';
-          badge.classList.add('cached');
-        } else {
-          badge.textContent = card.dataset.modelSize || '';
-          badge.classList.remove('cached');
-        }
-      }
-    }
-
-    worker.onmessage = (event) => {
-      const msg = event.data;
-      switch (msg.type) {
-        case 'ready':
-          wasmReady = true;
-          hudImports.querySelector('span:last-child').textContent = `${msg.importsCount} host imports`;
-          hudWasmSize.querySelector('strong').textContent = `${fmtKB(msg.wasmGzipBytes)} gz`;
-          hudWasmSize.title = `WASM binary: ${msg.wasmRawBytes.toLocaleString()} B raw · ${msg.wasmGzipBytes.toLocaleString()} B gzipped (ABI v${msg.abiVersion})`;
-          updateCacheBadges(msg.cachedUrls);
-          updateUiState();
-          break;
-
-        case 'cache_updated':
-          updateCacheBadges(msg.cachedUrls);
-          break;
-
-        case 'load_progress':
-          progressBox.classList.remove('hidden');
-          if (msg.phase === 'download') {
-            const pct = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : 0;
-            progressPhase.textContent = 'Downloading GGUF...';
-            progressPct.textContent = msg.total > 0 ? `${pct.toFixed(0)}%` : '--';
-            progressFill.style.width = `${pct}%`;
-            const speed = msg.speedBps ? ` · ${(msg.speedBps / 1048576).toFixed(1)} MB/s` : '';
-            progressBytes.textContent = msg.total > 0
-              ? `${fmtMB(msg.loaded)} / ${fmtMB(msg.total)}${speed}`
-              : `${fmtMB(msg.loaded)}${speed}`;
-            btnCancelDl.classList.remove('hidden');
-          } else if (msg.phase === 'cache') {
-            const pct = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : 100;
-            progressPhase.textContent = 'Streaming from Cache API...';
-            progressPct.textContent = msg.total > 0 ? `${pct.toFixed(0)}%` : '--';
-            progressFill.style.width = `${pct}%`;
-            progressBytes.textContent = msg.total > 0
-              ? `${fmtMB(msg.loaded)} / ${fmtMB(msg.total)}`
-              : msg.loaded > 0 ? fmtMB(msg.loaded) : 'Cached locally';
-            btnCancelDl.classList.add('hidden');
-          } else if (msg.phase === 'read') {
-            const pct = msg.total > 0 ? Math.min(100, (msg.loaded / msg.total) * 100) : 0;
-            progressPhase.textContent = 'Streaming local file...';
-            progressPct.textContent = msg.total > 0 ? `${pct.toFixed(0)}%` : '--';
-            progressFill.style.width = `${pct}%`;
-            progressBytes.textContent = msg.total > 0
-              ? `${fmtMB(msg.loaded)} / ${fmtMB(msg.total)}`
-              : fmtMB(msg.loaded || 0);
-            btnCancelDl.classList.add('hidden');
-          } else {
-            progressPhase.textContent = 'Initializing WASM session...';
-            progressPct.textContent = '100%';
-            progressFill.style.width = '100%';
-            progressBytes.textContent = fmtMB(msg.loaded || 0);
-            btnCancelDl.classList.add('hidden');
-          }
-          break;
-
-        case 'load_cancelled':
-          isLoadingModel = false;
-          if (!modelLoaded) activeModelUrl = null;
-          progressBox.classList.add('hidden');
-          updateUiState();
-          break;
-
-        case 'model_loaded':
-          isLoadingModel = false;
-          modelLoaded = true;
-          modelInfo = msg.info;
-          progressBox.classList.add('hidden');
-          modelMeta.classList.remove('hidden');
-
-          metaName.textContent = msg.info.name || msg.label;
-          metaName.title = msg.label;
-          metaFmt.textContent = msg.info.chat_format;
-          metaArch.textContent = msg.info.arch;
-          metaLayers.textContent = String(msg.info.layers);
-          metaEmbd.textContent = String(msg.info.embd);
-          metaHeads.textContent = `${msg.info.heads}/${msg.info.kv_heads}`;
-          metaVocab.textContent = msg.info.vocab.toLocaleString();
-          metaLoad.textContent = `${Math.round(msg.loadMs)} ms${msg.fromCache ? ' (cached)' : ''}`;
-
-          updateKvHud(msg.pos, msg.info.ctx);
-          hudPrefill.textContent = '-- tok/s';
-          hudDecode.textContent = '-- tok/s';
-          updateUiState();
-          syncConstraintToWorker(true);
-          promptInput.focus();
-          break;
-
-        case 'unloaded':
-          modelLoaded = false;
-          modelInfo = null;
-          if (!isLoadingModel) activeModelUrl = null;
-          modelMeta.classList.add('hidden');
-          updateKvHud(0, 0);
-          updateUiState();
-          break;
-
-        case 'constraint_status':
-          if (msg.kind === 1) {
-            jsonCompileStatus.textContent = msg.ok
-              ? `Compiled · ${msg.compileMs.toFixed(1)} ms`
-              : msg.error || 'Schema error';
-            jsonCompileStatus.className = `compile-status ${msg.ok ? 'ok' : 'err'}`;
-          } else if (msg.kind === 2) {
-            regexCompileStatus.textContent = msg.ok
-              ? `Compiled · ${msg.compileMs.toFixed(1)} ms`
-              : msg.error || 'Regex error';
-            regexCompileStatus.className = `compile-status ${msg.ok ? 'ok' : 'err'}`;
-          }
-          break;
-
-        case 'prefill_done': {
-          const st = turns.get(msg.turnId);
-          hudPrefill.textContent = `${msg.prefillTokPerSec.toFixed(1)} tok/s`;
-          updateKvHud(msg.pos, msg.ctx);
-          if (st) {
-            st.promptTokens = msg.promptTokens;
-            st.prefillTokPerSec = msg.prefillTokPerSec;
-            st.stats.textContent = `Prefilled ${msg.promptTokens} tok (${msg.prefillTokPerSec.toFixed(1)} t/s) · decoding...`;
-          }
-          break;
-        }
-
-        case 'token': {
-          const st = turns.get(msg.turnId);
-          hudDecode.textContent = `${msg.decodeTokPerSec.toFixed(1)} tok/s`;
-          if (msg.sparseSkipPct > 0) {
-            hudSparse.classList.remove('hidden');
-            hudSparseVal.textContent = `${msg.sparseSkipPct.toFixed(1)}% skip (${msg.allowedTokens} tok)`;
-          }
-          updateKvHud(msg.pos, msg.ctx);
-          if (st) {
-            st.text += msg.text;
-            st.body.textContent = st.text;
-            const cur = document.createElement('span');
-            cur.className = 'stream-cursor';
-            st.body.appendChild(cur);
-            const sparseNote = msg.sparseSkipPct > 0 ? ` · sparse ${msg.sparseSkipPct.toFixed(1)}% skip` : '';
-            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s)${sparseNote}`;
-            scrollBottom();
-          }
-          break;
-        }
-
-        case 'done': {
-          isGenerating = false;
-          const st = turns.get(msg.turnId);
-          updateKvHud(msg.pos, msg.ctx);
-          if (msg.decodeTokPerSec > 0) {
-            hudDecode.textContent = `${msg.decodeTokPerSec.toFixed(1)} tok/s`;
-          }
-          if (msg.sparseSkipPct > 0) {
-            hudSparse.classList.remove('hidden');
-            hudSparseVal.textContent = `${msg.sparseSkipPct.toFixed(1)}% skip`;
-          }
-          if (st) {
-            if (msg.reason === 'error' && msg.errorMessage) {
-              st.el.classList.add('error');
-              st.body.textContent = msg.errorMessage;
-            } else if (st.mode === 'json' && st.text.trim()) {
-              try {
-                st.body.innerHTML = highlightJson(st.text);
-                st.badge.innerHTML = `<span class="badge cached">Valid JSON · ${msg.reason === 'grammar' ? 'GrammarTerminated' : msg.reason}</span>`;
-              } catch {
-                st.body.textContent = st.text;
-              }
-            } else {
-              st.body.textContent = st.text || (msg.errorMessage || '(empty response)');
-              if (st.mode === 'regex' && msg.reason === 'grammar') {
-                st.badge.innerHTML = `<span class="badge cached">Regex Matched · GrammarTerminated</span>`;
-              } else if (msg.reason === 'stopped') {
-                st.badge.innerHTML = `<span class="badge">Stopped</span>`;
-              } else if (msg.reason === 'context_full') {
-                st.badge.innerHTML = `<span class="badge crimson">Context Full</span>`;
-              }
-            }
-
-            const stopLabel =
-              msg.reason === 'eos' ? 'EOS' :
-              msg.reason === 'grammar' ? 'GrammarTerminated' :
-              msg.reason === 'stopped' ? 'Stopped' :
-              msg.reason === 'max_tokens' ? 'Max tokens' :
-              msg.reason === 'context_full' ? 'Context full' : 'Error';
-
-            const sparseNote = msg.sparseSkipPct > 0 ? ` · sparse ${msg.sparseSkipPct.toFixed(1)}% lm_head skipped` : '';
-            st.stats.textContent = `${st.promptTokens} prefill (${st.prefillTokPerSec.toFixed(1)} t/s) · ${msg.generatedTokens} gen (${msg.decodeTokPerSec.toFixed(1)} t/s)${sparseNote} · ${stopLabel} · seed ${st.seed}`;
-
-            if (st.text) {
-              const copyBtn = document.createElement('button');
-              copyBtn.className = 'link-btn';
-              copyBtn.textContent = 'Copy';
-              copyBtn.onclick = () => {
-                navigator.clipboard?.writeText(st.text);
-                copyBtn.textContent = 'Copied';
-                setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
-              };
-              st.actions.appendChild(copyBtn);
-            }
-          }
-          updateUiState();
-          promptInput.focus();
-          break;
-        }
-
-        case 'reset_done':
-          updateKvHud(msg.pos, msg.ctx);
-          break;
-
-        case 'error':
-          isLoadingModel = false;
-          isGenerating = false;
-          if (!modelLoaded) activeModelUrl = null;
-          progressBox.classList.add('hidden');
-          statusDot.dataset.state = 'error';
-          appendErrorBanner(msg.message);
-          updateUiState();
-          break;
-      }
-    };
-
-    worker.postMessage({ type: 'init' });
-
-    // ── Event Listeners ──────────────────────────────────────────────────────
-    btnDrawerToggle.addEventListener('click', () => {
-      const open = samplerDrawer.classList.toggle('collapsed') === false;
-      btnDrawerToggle.classList.toggle('active', open);
-      btnDrawerToggle.setAttribute('aria-expanded', String(open));
-    });
-
-    btnRailToggle.addEventListener('click', () => {
-      leftRail.classList.toggle('open');
-    });
-
-    for (const card of modelCards) {
-      card.addEventListener('click', () => {
-        if (!wasmReady || isLoadingModel || isGenerating) return;
-        isLoadingModel = true;
-        activeModelUrl = card.dataset.modelUrl;
-        leftRail.classList.remove('open');
-        updateUiState();
-        worker.postMessage({
-          type: 'load_url',
-          url: card.dataset.modelUrl,
-          label: card.dataset.modelLabel,
-          maxSeq: parseInt(ctxSelect.value, 10),
-          seed: getSampler().seed,
-        });
-      });
-    }
-
-    function loadLocalFile(file) {
-      if (!file || !wasmReady || isLoadingModel || isGenerating) return;
-      if (!file.name.toLowerCase().endsWith('.gguf')) {
-        appendErrorBanner(`Expected a .gguf file, got "${file.name}".`);
-        return;
-      }
-      isLoadingModel = true;
-      activeModelUrl = null;
-      leftRail.classList.remove('open');
-      updateUiState();
-      worker.postMessage({
-        type: 'load_file',
-        file,
-        maxSeq: parseInt(ctxSelect.value, 10),
-        seed: getSampler().seed,
-      });
-    }
-
-    dropzone.addEventListener('click', () => fileInput.click());
-    dropzone.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') fileInput.click();
-    });
-    fileInput.addEventListener('change', () => {
-      if (fileInput.files?.[0]) loadLocalFile(fileInput.files[0]);
-      fileInput.value = '';
-    });
-
-    let dragDepth = 0;
-    window.addEventListener('dragenter', (e) => {
-      if (e.dataTransfer?.types?.includes('Files')) {
-        dragDepth += 1;
-        windowDrop.classList.add('visible');
-      }
-    });
-    window.addEventListener('dragover', (e) => {
-      e.preventDefault();
-    });
-    window.addEventListener('dragleave', () => {
-      dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) windowDrop.classList.remove('visible');
-    });
-    window.addEventListener('drop', (e) => {
-      e.preventDefault();
-      dragDepth = 0;
-      windowDrop.classList.remove('visible');
-      const file = e.dataTransfer?.files?.[0];
-      if (file) loadLocalFile(file);
-    });
-
-    btnCancelDl.addEventListener('click', () => {
-      worker.postMessage({ type: 'cancel_download' });
-    });
-
-    btnClearCache.addEventListener('click', () => {
-      worker.postMessage({ type: 'clear_cache' });
-    });
-
-    btnUnload.addEventListener('click', () => {
-      worker.postMessage({ type: 'unload' });
-    });
-
-    // Constrained decoding tabs & presets
-    for (const btn of segBtns) {
-      btn.addEventListener('click', () => setMode(btn.dataset.mode));
-    }
-
-    $('json-presets').addEventListener('click', (e) => {
-      const chip = e.target.closest('.preset-chip');
-      if (!chip) return;
-      currentJsonPreset = chip.dataset.preset;
-      for (const c of $('json-presets').querySelectorAll('.preset-chip')) {
-        c.classList.toggle('active', c === chip);
-      }
-      schemaEditor.value = JSON_PRESETS[currentJsonPreset].schema;
-      syncConstraintToWorker(true);
-    });
-
-    $('regex-presets').addEventListener('click', (e) => {
-      const chip = e.target.closest('.preset-chip');
-      if (!chip) return;
-      currentRegexPreset = chip.dataset.preset;
-      for (const c of $('regex-presets').querySelectorAll('.preset-chip')) {
-        c.classList.toggle('active', c === chip);
-      }
-      regexEditor.value = REGEX_PRESETS[currentRegexPreset].pattern;
-      syncConstraintToWorker(true);
-    });
-
-    schemaEditor.addEventListener('input', () => syncConstraintToWorker(false));
-    regexEditor.addEventListener('input', () => syncConstraintToWorker(false));
-
-    $('btn-fill-json-prompt').addEventListener('click', () => {
-      promptInput.value = JSON_PRESETS[currentJsonPreset].prompt;
-      updateUiState();
-      promptInput.focus();
-    });
-
-    $('btn-fill-regex-prompt').addEventListener('click', () => {
-      promptInput.value = REGEX_PRESETS[currentRegexPreset].prompt;
-      updateUiState();
-      promptInput.focus();
-    });
-
-    // Starter prompt cards
-    for (const btn of document.querySelectorAll('.starter-btn')) {
-      btn.addEventListener('click', () => {
-        const sMode = btn.dataset.starterMode || 'free';
-        const sPreset = btn.dataset.starterPreset;
-        if (sMode === 'json' && sPreset && JSON_PRESETS[sPreset]) {
-          currentJsonPreset = sPreset;
-          schemaEditor.value = JSON_PRESETS[sPreset].schema;
-          for (const c of $('json-presets').querySelectorAll('.preset-chip')) {
-            c.classList.toggle('active', c.dataset.preset === sPreset);
-          }
-        }
-        setMode(sMode);
-        promptInput.value = btn.dataset.starterPrompt || '';
-        updateUiState();
-        if (modelLoaded && !isGenerating) {
-          sendPrompt(promptInput.value, true);
-        } else {
-          promptInput.focus();
-        }
-      });
-    }
-
-    // Composer & actions
-    promptInput.addEventListener('input', () => {
-      promptInput.style.height = 'auto';
-      promptInput.style.height = `${Math.min(160, promptInput.scrollHeight)}px`;
-      updateUiState();
-    });
-
-    promptInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        if (!isGenerating && promptInput.value.trim()) {
-          sendPrompt(promptInput.value);
-        }
-      }
-    });
-
-    btnSend.addEventListener('click', () => {
-      if (isGenerating) {
-        worker.postMessage({ type: 'stop' });
-      } else {
-        sendPrompt(promptInput.value);
-      }
-    });
-
-    btnReset.addEventListener('click', () => {
-      worker.postMessage({ type: 'reset', seed: getSampler().seed });
-      turns.clear();
-      for (const child of [...messagesInner.children]) {
-        if (child !== emptyState) child.remove();
-      }
-      emptyState.classList.remove('hidden');
-      hudPrefill.textContent = '-- tok/s';
-      hudDecode.textContent = '-- tok/s';
-      updateUiState();
-    });
-
-    btnReplay.addEventListener('click', () => {
-      if (!lastUserPrompt || isGenerating || !modelLoaded) return;
-      sendPrompt(lastUserPrompt, true);
-    });
-
-    // Sampler slider bindings
-    function bindRange(el, labelEl, fmt) {
-      const update = () => {
-        labelEl.textContent = fmt(parseFloat(el.value));
-        updateUiState();
-        if (modelLoaded && !isGenerating) {
-          worker.postMessage({ type: 'set_sampler', sampler: getSampler() });
-        }
-      };
-      el.addEventListener('input', update);
-      update();
-    }
-
-    bindRange(rngTemp, $('val-temp'), (v) => (v === 0 ? '0.00 (greedy)' : v.toFixed(2)));
-    bindRange(rngTopK, $('val-topk'), (v) => String(Math.round(v)));
-    bindRange(rngTopP, $('val-topp'), (v) => v.toFixed(2));
-    bindRange(rngMinP, $('val-minp'), (v) => v.toFixed(2));
-    bindRange(rngRep, $('val-rep'), (v) => v.toFixed(2));
-    bindRange(rngMaxTok, $('val-maxtok'), (v) => String(Math.round(v)));
-
-    inpSeed.addEventListener('input', () => {
-      updateUiState();
-      if (modelLoaded && !isGenerating) {
-        worker.postMessage({ type: 'set_sampler', sampler: getSampler() });
-      }
-    });
-
-    $('btn-rand-seed').addEventListener('click', () => {
-      inpSeed.value = String(Math.floor(Math.random() * 1_000_000));
-      inpSeed.dispatchEvent(new Event('input'));
-    });
-
-    $('btn-sampler-defaults').addEventListener('click', () => {
-      rngTemp.value = '0.7';
-      rngTopK.value = '40';
-      rngTopP.value = '0.9';
-      rngMinP.value = '0.05';
-      rngRep.value = '1.1';
-      rngMaxTok.value = '256';
-      inpSeed.value = '42';
-      for (const el of [rngTemp, rngTopK, rngTopP, rngMinP, rngRep, rngMaxTok, inpSeed]) {
-        el.dispatchEvent(new Event('input'));
-      }
-    });
-
-    $('btn-sys-default').addEventListener('click', () => {
-      sysPrompt.value = DEFAULT_SYSTEM;
-    });
-
-    updateStageModeLabel();
-    updateUiState();
-  </script>
+</section>
+
+<section class="give" id="give">
+  <svg class="give-llama" aria-hidden="true"><use href="#llama"/></svg>
+  <div class="give-in">
+    <h2>give blood.</h2>
+    <p>One star. It takes a second and you keep all of yours.</p>
+    <p class="give-acts"><a class="give-star" href="https://github.com/elberacasa/llama.blood">star llama.blood</a><button type="button" id="give-copy">copy the agent prompt</button></p>
+  </div>
+  <footer>
+    <p>MIT. Written in <a href="https://github.com/anomalyco/blood">Blood</a>. The page model is <a href="https://huggingface.co/karpathy/tinyllamas">stories260K</a> by Andrej Karpathy (MIT). Vocabulary from <a href="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF">Qwen2.5</a> (Apache-2.0). Set in Archivo and OpenMono (OFL).</p>
+    <p><a href="https://github.com/elberacasa/llama.blood/blob/main/README.md">readme</a> <a href="https://github.com/elberacasa/llama.blood/blob/main/AGENTS.md">engineering rules</a> <a href="./llms.txt">llms.txt</a> <a href="#top">top</a></p>
+  </footer>
+</section>
+
+</main>
+
+<div class="drop-here" id="drop-here" hidden><p>drop the .gguf<small>it stays on this machine</small></p></div>
 </body>
 </html>

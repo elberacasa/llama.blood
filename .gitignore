@@ -5,6 +5,7 @@ models/
 *.gguf
 *.wasm
 !web/*.wasm
+!web/data/stories260k.gguf
 .DS_Store
 __pycache__/
 *.pyc

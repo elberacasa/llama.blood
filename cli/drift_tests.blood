@@ -151,10 +151,13 @@ test "production code has zero unsafe, dbg, grime markers, and valid SIMD kernel
                 assert !src.contains(m_todo)
                 assert !src.contains(m_fixme)
                 assert !src.contains(m_hack)
-                if dir == "core" && uses_simd_code(src) {
-                    assert src.starts_with("// Kernel:")
-                    assert src.contains("\n// Reference:")
-                    assert src.contains("\n// Test:")
+                if dir == "core" {
+                    assert !src.contains("std.perf.")
+                    if uses_simd_code(src) {
+                        assert src.starts_with("// Kernel:")
+                        assert src.contains("\n// Reference:")
+                        assert src.contains("\n// Test:")
+                    }
                 }
             }
         }

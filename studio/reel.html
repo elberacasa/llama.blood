@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<!-- The launch reel. Every frame is a pure function of time: `draw(t)`.
+     Preview: node studio/render.mjs --preview, then open the printed address. Space pauses, arrows step. -->
+<html><head><meta charset="utf-8"><style>
+@font-face { font-family: Archivo; src: url(../web/fonts/archivo.woff2); font-weight: 100 900; font-stretch: 62% 125% }
+@font-face { font-family: OpenMono; src: url(../web/fonts/openmono-400.woff2); font-weight: 400 }
+@font-face { font-family: OpenMono; src: url(../web/fonts/openmono-700.woff2); font-weight: 700 }
+body { margin: 0; background: #000 } canvas { display: block; width: 1920px; height: 1080px } .preview canvas { width: 100vw; height: auto }
+</style></head><body><canvas id="c" width="1920" height="1080"></canvas>
+<script type="module">
+import { barcode } from '../web/js/lib.js';
+import { halftone } from './halftone.js';
+import { BEAT, CUT, H, LINE_EVERY, ROUND_EVERY, SPIN, STAMP, TOSS, W, WORDS } from './timeline.js';
+
+const INK = '#120a0c', RED = '#d8102f', PLASMA = '#f5cb33', STOCK = '#e5eaea', VEIN = '#8f0a22';
+const LLAMA = new Path2D('{{LLAMA}}'), MARK = new Path2D('{{LLAMA}}{{LETTERS}}'), DOT = new Path2D('{{DOT}}');
+const c = document.getElementById('c').getContext('2d', { willReadFrequently: true });
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x)), mix = (a, b, k) => a + (b - a) * k;
+const out = (x) => 1 - (1 - clamp(x)) ** 4, inOut = (x) => { x = clamp(x); return x < 0.5 ? 8 * x ** 4 : 1 - (-2 * x + 2) ** 4 / 2; };
+const slam = (x) => 1 + 0.16 * Math.exp(-x * 16) * Math.cos(x * 30); // lands a little big, settles fast
+const get = async (u, how = 'json') => { const r = await fetch(u); if (!r.ok) throw new Error(u); return r[how](); };
+
+function text(s, x, y, size, { weight = 900, wide = 'extra-condensed', fill = INK, align = 'left', mono = false, track = -0.02 } = {}) {
+  c.font = `${mono ? (weight > 500 ? 700 : 400) : weight} ${size}px ${mono ? 'OpenMono' : 'Archivo'}`; c.fontStretch = mono ? 'normal' : wide; c.letterSpacing = mono ? '0px' : `${size * track}px`;
+  c.textAlign = align; c.textBaseline = 'alphabetic'; c.fillStyle = fill; c.fillText(s, x, y); return c.measureText(s).width;
+}
+const box = (x, y, w, h, r = 0) => { c.beginPath(); c.roundRect(x, y, w, h, r); };
+const bg = (col) => { c.setTransform(1, 0, 0, 1, 0, 0); c.fillStyle = col; c.fillRect(0, 0, W, H); };
+
+const [spin, match, receipts, footage] = await Promise.all([get('../web/data/spin.json'), get('../web/data/crossmatch.json'), get('receipts.txt', 'text'), get('out/page/index.json')]);
+const lines = receipts.trimEnd().split('\n');
+const shots = await Promise.all(footage.frames.map(async (f) => ({ t: f.t, img: await createImageBitmap(await get(`out/page/${f.name}`, 'blob')) })));
+await Promise.all(['900 100px Archivo', '600 100px Archivo', '400 20px OpenMono', '700 20px OpenMono'].map((f) => document.fonts.load(f)));
+
+// ── type zero, then the bag it is printed on ────────────────────────────────────────────────
+const code = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); barcode(code, 'LLAMA.BLOOD 0-NEG');
+const CODE = new Path2D(code.querySelector('path').getAttribute('d')), CODE_W = +code.getAttribute('viewBox').split(' ')[2];
+const pulse = (t) => { const b = t % BEAT; return Math.exp(-b * 13); };
+const trace = (a) => (a < 0 || a > 0.45 ? 0 : 1.1 * Math.exp(-(((a - 0.05) / 0.011) ** 2)) - 0.33 * Math.exp(-(((a - 0.085) / 0.013) ** 2)) + 0.16 * Math.exp(-(((a - 0.23) / 0.045) ** 2)));
+
+function label(t) {
+  const far = inOut((t - CUT.bag + 0.15) / 0.95), z = mix(2.45, 1.6, far), cx = mix(918, 600, far), cy = mix(285, 332, far);
+  if (far > 0) { c.setTransform(1, 0, 0, 1, 0, 0); halftone(c, W, H, t * 0.9, mix(190, 96, out((t - CUT.bag) / 1.6)), 9); } else bg('#fff');
+  const drift = clamp((t - CUT.bag - 0.8) / 3) * 0.02;
+  c.setTransform(z * (1 + drift), 0, 0, z * (1 + drift), W / 2 - cx * z * (1 + drift), H / 2 - cy * z * (1 + drift));
+  const g = (1 - far) * 900;
+  c.save(); c.shadowColor = '#2f020ccc'; c.shadowBlur = 40; c.shadowOffsetY = 22; box(44 - g, 74 - g, 1112 + 2 * g, 516 + 2 * g, 12); c.fillStyle = '#fff'; c.fill(); c.restore();
+  // the zero
+  const beat = t < CUT.bag ? 1 + 0.018 * pulse(t) : 1;
+  c.save(); c.translate(797, 252); c.scale(beat, beat); c.translate(-797, -252);
+  c.font = '900 470px Archivo'; c.fontStretch = 'semi-condensed'; c.letterSpacing = '0px'; c.textAlign = 'center'; c.textBaseline = 'alphabetic'; c.lineJoin = 'round'; c.lineWidth = 11; c.strokeStyle = INK; c.strokeText('0', 797, 420); c.fillStyle = '#fff'; c.fillText('0', 797, 420); c.restore();
+  // what it is zero of
+  const w = WORDS.findLast(([s]) => t >= s), age = t - w[0], size = Math.min(84, (84 * 350) / measure(w[1], 84)), wide = measure(w[1], size) + 38, left = mix(838, 1126 - wide, w[1] === 'negative' ? far : 0), k = slam(age);
+  c.save(); c.translate(left, 380); c.scale(k, k); c.fillStyle = INK; c.fillRect(0, -52, wide, 104); text(w[1], 19, size * 0.27, size, { fill: '#fff' }); c.restore();
+  if (far <= 0) return;
+  // the rest of the label prints
+  const p = clamp((t - CUT.bag - 0.25) / 0.75);
+  c.save(); box(44, 74, 1112, 516 * (Math.floor(p * 24) / 24), 0); c.clip();
+  c.fillStyle = INK; c.fillRect(642, 74, 2, 516);
+  c.save(); c.translate(78, 104); c.scale(360 / CODE_W, 5); c.fill(CODE); c.restore();
+  text('378,268 bytes', 608, 150, 20, { mono: true, weight: 400, align: 'right' });
+  c.save(); c.translate(78, 262); c.scale(530 / 4176, 530 / 4176); c.translate(160, 905); c.fillStyle = INK; c.fill(MARK, 'evenodd'); c.fillStyle = RED; c.fill(DOT); c.restore();
+  text('A language model engine with', 78, 515, 34, { weight: 600, wide: 'normal', track: -0.012 }); text('nothing in it to reject.', 78, 555, 34, { weight: 600, wide: 'normal', track: -0.012 });
+  [['unsafe', 0, 0], ['host imports', 1, 0], ['allocs per token', 0, 1], ['c in the core', 1, 1]].forEach(([s, i, j]) => { const x = 674 + i * 239, y = 482 + j * 42; c.fillStyle = INK; c.fillRect(x, y, 213, 2); text(s, x, y + 27, 21, { weight: 700, wide: 'normal', track: -0.01 }); text('0', x + 212, y + 29, 24, { mono: true, weight: 700, align: 'right' }); });
+  c.restore();
+}
+const measure = (s, size) => { c.font = `900 ${size}px Archivo`; c.fontStretch = 'extra-condensed'; c.letterSpacing = `${size * -0.02}px`; return c.measureText(s).width; };
+function monitor(t, y, col) {
+  c.setTransform(1, 0, 0, 1, 0, 0); c.beginPath(); const V = 520, head = W * 0.93;
+  for (let x = 0; x <= head; x += 2) { const at = t - (head - x) / V, b = at < 0 ? 9 : at % BEAT; x ? c.lineTo(x, y - trace(b) * 96) : c.moveTo(x, y); }
+  c.lineWidth = 7; c.lineJoin = 'round'; c.strokeStyle = col; c.stroke(); c.beginPath(); c.arc(head, y - trace(t % BEAT) * 96, 12, 0, 7); c.fillStyle = col; c.fill();
+}
+
+// ── receipts ────────────────────────────────────────────────────────────────────────────────
+function printer(s) {
+  bg(STOCK);
+  const n = Math.min(lines.length, Math.floor(s / LINE_EVERY) + 1), lh = 43, x = 800, w = 1000, slot = H - 74, top = slot - n * lh - 60;
+  c.save(); c.beginPath(); c.rect(0, 0, W, slot); c.clip();
+  c.fillStyle = '#fff'; c.strokeStyle = INK; c.lineWidth = 2; c.beginPath(); c.moveTo(x, slot + 9); c.lineTo(x, top); for (let i = 0; i < 40; i++) c.lineTo(x + (i + 0.5) * (w / 40), top - (i % 2 ? 0 : 13)); c.lineTo(x + w, top); c.lineTo(x + w, slot + 9); c.fill(); c.stroke();
+  lines.slice(0, n).forEach((l, i) => {
+    const y = slot - (n - i) * lh + 22, hot = /alloc|Verified/.test(l), k = out((s - i * LINE_EVERY - 0.14) / 0.22);
+    if (hot && k > 0) { c.fillStyle = PLASMA; c.fillRect(x + 34, y - 30, (w - 68) * k, 41); }
+    text(l, x + 44, y, 28, { mono: true, weight: hot || /^(\$|llama)/.test(l) ? 700 : 400 });
+  });
+  c.restore(); c.fillStyle = INK; c.fillRect(x - 46, slot, w + 92, 18); c.fillRect(x - 46, slot, w + 92, 200); 
+  text('it prints', 90, 440, 216); text('receipts.', 90, 632, 216);
+  text('From ./scripts/demo.sh, on an M5 Max.', 96, 740, 34, { weight: 600, wide: 'normal', track: -0.01 });
+}
+
+// ── centrifuge ──────────────────────────────────────────────────────────────────────────────
+const N = spin.rows, CELL = 3, COLS = W / CELL, ROWS = Math.ceil(N / COLS), TOP = 34, DEAL = 93901;
+const herd = (() => { const o = new OffscreenCanvas(COLS, ROWS).getContext('2d'); o.fillStyle = '#fff'; for (let i = 0; i < 8; i++) { const tall = ROWS * (0.62 + 0.3 * Math.abs(Math.sin(i * 2.3 + 0.9))), z = tall / 905; o.save(); o.translate((i + 0.55) * 100, ROWS + 2); o.scale(i % 4 === 2 ? -z : z, z); o.fill(LLAMA, 'evenodd'); o.restore(); } const d = o.getImageData(0, 0, COLS, ROWS).data; return Uint8Array.from({ length: N }, (_, i) => d[i * 4 + 3]); })();
+const rnd = Float32Array.from({ length: N }, (_, i) => { const s = Math.sin((i + 1) * 12.9898) * 43758.5453; return s - Math.floor(s); });
+const spot = (id) => { const p = (id * DEAL) % N; return [((p % COLS) + 0.5) * CELL, (Math.floor(p / COLS) + 0.5) * CELL + TOP]; };
+const shown = (s) => s.replace(/\n/g, '↵').replace(/ /g, '·');
+const FIRST = spin.steps.findIndex((s) => s.text === 'rep'); // the first crowded choice
+const DARK = 0xff270fcc | 0, PALE = 0xff1f6fe0 | 0; // little-endian ABGR
+function centrifuge(s) {
+  bg(PLASMA);
+  const k = clamp((s - SPIN.up) / (SPIN.land - SPIN.up)), first = FIRST;
+  const step = s < SPIN.run ? first : Math.min(spin.steps.length - 1, first + 1 + Math.floor(((s - SPIN.run) / (SPIN.done - SPIN.run)) * (spin.steps.length - first - 1)));
+  if (k < 1) {
+    const im = c.getImageData(0, 0, W, H), px = new Int32Array(im.data.buffer), X = W / 2, Y = TOP + (ROWS * CELL) / 2;
+    for (let i = 0; i < N; i++) {
+      const hx = ((i % COLS) + 0.5) * CELL, hy = (Math.floor(i / COLS) + 0.5) * CELL + TOP, r = rnd[i], a = clamp((k - r * 0.38) / 0.62), e = a * a * (3 - 2 * a);
+      let x = hx, y = hy;
+      if (e > 0) { const vx = hx - X, vy = hy - Y, an = e * e * (3.4 + 2.6 * r) + (e * 600) / (140 + Math.hypot(vx, vy)), m = 1 + e * e * e * (3.6 + 1.6 * r), co = Math.cos(an) * m, si = Math.sin(an) * m; x = X + vx * co - vy * si; y = Y + vx * si + vy * co; }
+      const lit = herd[i] > 127, d = lit ? 3 : 1, x0 = (x - 1) | 0, y0 = (y - 1) | 0;
+      if (x0 < 0 || y0 < 0 || x0 > W - 4 || y0 > H - 4) continue;
+      for (let q = 0; q < d; q++) for (let w = 0; w < d; w++) if (!(lit && q === 2 && w === 2)) px[(y0 + q) * W + x0 + w] = lit ? DARK : PALE;
+    }
+    c.putImageData(im, 0, 0);
+  } else { c.fillStyle = '#d8a51c'; for (let y = 0; y < ROWS; y += 4) for (let x = 0; x < COLS; x += 4) c.fillRect((x + 0.5) * CELL, (y + 0.5) * CELL + TOP, 1.5, 1.5); }
+  const st = spin.steps[step], set = spin.sets[st.set], grow = out((k - 0.6) / 0.4);
+  if (grow > 0) {
+    const small = set.ids.length > 24; c.fillStyle = '#c90825';
+    c.beginPath(); for (const id of set.ids) { const [x, y] = spot(id), r = (small ? 8 : 19) * grow; c.moveTo(x + r, y); c.arc(x, y, r, 0, 7); } c.fill();
+    const [hx, hy] = spot(st.id); c.fillStyle = INK; c.beginPath(); c.arc(hx, hy, 28 * grow, 0, 7); c.fill();
+    if (k === 1) {
+      const put = [], tag = (id, name, hit) => { const [x, y] = spot(id), w = shown(name).length * 16.2 + 14, px2 = clamp(x, w / 2 + 6, W - w / 2 - 6); if (put.some((p) => Math.abs(p[0] - px2) < (p[2] + w) / 2 && Math.abs(p[1] - y) < 44)) return; put.push([px2, y, w]); const ty = y + (hit ? 34 : 24); c.fillStyle = hit ? INK : PLASMA; box(px2 - w / 2, ty + (hit ? 0 : 4), w, hit ? 38 : 32, 5); c.fill(); text(shown(name), px2, ty + 28, 27, { mono: true, weight: 700, align: 'center', fill: hit ? '#fff' : INK }); };
+      tag(st.id, st.text, true); if (set.names) set.ids.forEach((id, i) => tag(id, set.names[i], false));
+    }
+  }
+  const y = 1012, live = Math.round(N + (spin.sets[spin.steps[first].set].ids.length - N) * (1 - (1 - k) ** 3)), num = k < 1 ? live : set.ids.length;
+  const w = text(num.toLocaleString('en'), 66, y, 250);
+  const say = s < SPIN.up ? ['rows scored for every', 'token Qwen writes.'] : k < 1 ? ['ask it for JSON', 'instead.'] : s < SPIN.done ? ['rows are still legal.', 'skip the rest.'] : ['legal rows, out of', '151,936.'];
+  say.forEach((l, i) => text(l, 66 + w + 34, y - 62 + i * 58, 54, { weight: 700, wide: 'semi-condensed' }));
+  if (k === 1) {
+    const x = 1180; let cx = x, cy = 806; c.font = '400 26px OpenMono';
+    spin.steps.forEach((o, i) => { for (const ch of o.text) { if (ch === '\n') { cx = x; cy += 33; continue; } if (i <= step) { if (i === step) { c.fillStyle = RED; c.fillRect(cx, cy - 24, 15.7, 32); } text(ch, cx, cy, 26, { mono: true, weight: i === step ? 700 : 400, fill: i === step ? '#fff' : INK }); } cx += 15.6; } });
+  }
+  if (s >= SPIN.done) {
+    const q = slam(s - SPIN.done); c.save(); c.translate(W / 2, 400); c.scale(q, q); c.fillStyle = INK; c.fillRect(-700, -196, 1400, 392);
+    text('valid JSON, and faster.', 0, -52, 142, { fill: '#fff', align: 'center' });
+    const a = text('7.1', -330, 122, 150, { fill: '#8d7a7e', weight: 600 }); c.fillStyle = '#8d7a7e'; c.fillRect(-338, 68, a + 14, 9);
+    const b = text('10.9', -330 + a + 54, 122, 150, { fill: PLASMA }); text('tok/s, in a browser', -330 + a + 54 + b + 26, 122, 46, { fill: '#fff', weight: 600, wide: 'normal' }); c.restore();
+  }
+}
+
+// ── cross-match ─────────────────────────────────────────────────────────────────────────────
+function crossmatch(s) {
+  bg('#fff');
+  text('a small model guesses.', 104, 206, 176); text('the big one checks.', 104, 366, 176);
+  const R = match.rounds, pitch = 46.4, x0 = 126, n = s / ROUND_EVERY;
+  R.forEach((r, i) => { const age = (n - i) * ROUND_EVERY; for (let k = 0; k < r[0].length; k++) {
+    const x = x0 + i * pitch, y = 480 + k * 50, v = k < r[1] ? 1 : k === r[1] ? 0 : -1, g = out(age / 0.2);
+    c.beginPath(); c.arc(x, y, 19, 0, 7); c.lineWidth = 2.2; c.setLineDash(age > 0 && v < 0 ? [5, 5] : []); c.strokeStyle = age > 0 && v < 0 ? '#9aa5a5' : INK; c.stroke(); c.setLineDash([]);
+    if (age > 0 && v > 0) { c.beginPath(); c.arc(x, y, 16 * g, 0, 7); c.fillStyle = RED; c.fill(); }
+    if (age > 0 && v === 0) { c.fillStyle = VEIN; c.beginPath(); for (const [a, b, q] of [[-5, -6, 5], [4, -8, 3], [9, -2, 4.4], [-10, 2, 3.5], [0, 1, 5.4], [11, 6, 3], [-5, 9, 4.2], [5, 10, 4.6]]) { c.moveTo(x + (a + q) * g, y + b * g); c.arc(x + a * g, y + b * g, q * g, 0, 7); } c.fill(); }
+  } });
+  // one tick per pass of the big model, both lanes at their README pace
+  const span = R.length * ROUND_EVERY, slow = (span * 97.5) / 79.5, a = clamp(Math.floor((s / slow) * match.tokens), 0, match.tokens), b = clamp(Math.floor(n), 0, R.length);
+  [['1.7B alone', a, 690], ['1.7B with a 135M donor', b, 868]].forEach(([name, m, y]) => { text(name, 104, y, 40, { weight: 700, wide: 'normal' }); text(`${m} passes`, 1816, y, 40, { weight: 700, wide: 'normal', align: 'right' }); c.fillStyle = m === b && y > 800 ? RED : INK; for (let i = 0; i < m; i++) c.fillRect(104 + i * 13.38, y + 24, 6.5, 66); });
+  if (s >= STAMP) { const q = slam(s - STAMP); c.save(); c.translate(1130, 948); c.rotate(-0.045); c.scale(q, q); c.fillStyle = INK; c.fillRect(-420, -84, 840, 168); text('same bytes out.', 0, 46, 146, { fill: '#fff', align: 'center' }); c.restore(); }
+}
+
+// ── the page, filmed in real time ───────────────────────────────────────────────────────────
+function page(s) {
+  bg('#000'); const f = shots.findLast((q) => q.t <= s) ?? shots[0], z = 1 + 0.5 * inOut((s - footage.zoom) / 0.7);
+  c.save(); c.translate(footage.focus[0] * (1 - z), footage.focus[1] * (1 - z)); c.scale(z, z); c.drawImage(f.img, 0, 0, W, H); c.restore();
+}
+
+// ── give blood ──────────────────────────────────────────────────────────────────────────────
+function give(s) {
+  bg(RED);
+  const up = out((s - 0.45) / 0.75), z = 1.06, nod = Math.sin(clamp((s - TOSS) / 0.3) * Math.PI) * -24, air = clamp((s - TOSS - 0.12) / 0.56), hop = air * (1 - air) * -4 * 250;
+  c.save(); c.translate(1556, 1202 + (1 - up) * 1000 + nod); c.scale(z, z); c.fillStyle = INK; c.fill(LLAMA, 'evenodd'); c.restore();
+  const k = slam(s); c.save(); c.translate(90, 440); c.scale(k, k); text('give blood', 0, 0, 400, { fill: '#fff' }); const w = measure('give blood', 400); text('.', w, hop, 400, { fill: '#fff' }); c.restore();
+  if (s > 1) { c.save(); c.translate(100, 700); c.scale(0.21, 0.21); c.translate(160, 905 - 700); c.fillStyle = '#fff'; c.fill(MARK, 'evenodd'); c.fillStyle = INK; c.fill(DOT); c.restore(); }
+  if (s > 1.5) { text('github.com/elberacasa/llama.blood', 102, 880, 46, { mono: true, weight: 700, fill: '#fff' }); text('Zero unsafe. Zero host imports. Zero allocations per token.', 102, 950, 40, { weight: 600, wide: 'normal', fill: '#fff', track: -0.01 }); }
+}
+
+function draw(t) {
+  c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, W, H);
+  if (t < CUT.receipts) { label(t); if (t < CUT.bag - 0.15) monitor(t, 1012, RED); }
+  else if (t < CUT.spin) printer(t - CUT.receipts);
+  else if (t < CUT.match) centrifuge(t - CUT.spin);
+  else if (t < CUT.page) crossmatch(t - CUT.match);
+  else if (t < CUT.give) page(t - CUT.page);
+  else give(t - CUT.give);
+  c.setTransform(1, 0, 0, 1, 0, 0);
+}
+window.draw = draw; draw(0); document.title = 'ready';
+if (new URLSearchParams(location.search).has('play')) {
+  document.body.className = 'preview'; let t = 0, last = performance.now(), go = true;
+  addEventListener('keydown', (e) => { if (e.key === ' ') { go = !go; e.preventDefault(); } if (e.key === 'ArrowRight') t += 1 / 60; if (e.key === 'ArrowLeft') t -= 1 / 60; });
+  const tick = (n) => { if (go) t += (n - last) / 1000; last = n; t = ((t % CUT.end) + CUT.end) % CUT.end; draw(t); requestAnimationFrame(tick); }; requestAnimationFrame(tick);
+}
+</script></body></html>

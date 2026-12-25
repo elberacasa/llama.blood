@@ -1,6 +1,8 @@
 # `llama.blood`
 
-**A zero-`unsafe`, zero-allocation-decode GGUF LLM inference engine written in pure Blood — running real Llama 2/3/3.2, Qwen2/2.5, Qwen3, SmolLM2, and Mistral models natively up to 1,515 tok/s prefill & 421 tok/s decode (with grammar-guided sparse `lm_head` making JSON Schema *faster* than unconstrained, and lossless `--draft` speculative decoding beating `llama.cpp` CPU) plus a `143.4 KiB` zero-import browser WebAssembly runtime.**
+[![llama.blood, type 0 negative: 0 unsafe, 0 host imports, 0 allocations per token](web/card.png)](https://elberacasa.github.io/llama.blood/)
+
+**A zero-`unsafe`, zero-allocation-decode GGUF LLM inference engine written in pure Blood — running real Llama 2/3/3.2, Qwen2/2.5, Qwen3, SmolLM2, and Mistral models natively up to 1,515 tok/s prefill & 421 tok/s decode (with grammar-guided sparse `lm_head` making JSON Schema *faster* than unconstrained, and lossless `--draft` speculative decoding beating `llama.cpp` CPU) plus a `143.5 KiB` zero-import browser WebAssembly runtime.**
 
 ---
 
@@ -14,7 +16,7 @@
 - **Grammar-Guided Sparse `lm_head` — Structured Output *Faster* Than Unconstrained.** Our pure-Blood JSON Schema PDA and Regex NFA precompute an inverted first-byte bucket index and `O(1)` plain-string flags, then evaluate ONLY grammar-allowed rows of `output.weight` (`Compute.matvec_sparse`) — or skip 100% of `lm_head` on forced single-token transitions — skipping up to **99.8% of vocabulary rows** with **100% bit-for-bit parity** on both native CPU (`Llama-3.2-1B`: `122.9 -> 138.5 tok/s`) and browser WASM (`Qwen2.5-0.5B`: `7.1 -> 10.9 tok/s`).
 - **Lossless Draft-Model Speculative Decoding (`--draft`).** Pure-Blood Leviathan et al. (2023) draft-and-verify over `forward_batch_logits` verifies up to 8 positions in one weight-reusing GEMM pass with in-place KV rollback and `0` decode heap allocations — delivering **100% byte-for-byte identical** output up to **+39% faster** (`SmolLM2-1.7B + 135M`: `114.4 tok/s`, beating `llama.cpp` CPU's `101.9 tok/s`).
 - **Typed effects as hardware abstraction (`service Compute`).** The transformer declares `needs { Compute }` and never mentions threads or OS targets. Native CLI provides `Compute.Parallel` / `Compute.ParallelBounded`; browser WASM provides `Compute.Serial`.
-- **`143.4 KiB` gzipped freestanding WebAssembly (`0` host imports, 1x peak RAM).** Instantiates with `new WebAssembly.Instance(mod, {})`, streams multi-hundred-MB GGUF weights via `ll_buf_*`/`ll_load_buf`, and exposes live `SPARSE LM_HEAD` telemetry (`ll_sparse_stats`) in the browser HUD.
+- **`143.5 KiB` gzipped freestanding WebAssembly (`0` host imports, 1x peak RAM).** Instantiates with `new WebAssembly.Instance(mod, {})`, streams multi-hundred-MB GGUF weights via `ll_buf_*`/`ll_load_buf`, and exposes live `SPARSE LM_HEAD` telemetry (`ll_sparse_stats`) in the browser HUD.
 - **OpenAI HTTP/1.1 + SSE server with multi-turn KV-cache prefix reuse.** `llama.blood serve` reuses unchanged prompt/history KV prefixes across turns (`Session.rewind`) and returns `timings` (including `cache_n` and `lm_head_skip_pct`) alongside `response_format` JSON Schema enforcement.
 - **Rules enforced in code, not prose.** [cli/drift_tests.blood](cli/drift_tests.blood) and [scripts/gate.sh](scripts/gate.sh) enforce zero-alloc budgets, zero lint findings (`{"lexicon": true}`), zero broken links, synced module docs, and a hard `<= 200` LOC cap on `core/transformer.blood`.
 
@@ -26,7 +28,7 @@
 flowchart LR
     GGUF["GGUF File (mmap / Streaming WASM Buf)"] --> CORE["llama.core (caps: [], 0 unsafe, 0 FFI)"]
     CORE -->|"provide { PoolTasks, Compute.Parallel }"| CLI["llama.cli (native binary + --draft)"]
-    CORE -->|"provide { Compute.Serial }"| WASM["llama.wasm (143.4 KiB gzip, 0 imports)"]
+    CORE -->|"provide { Compute.Serial }"| WASM["llama.wasm (143.5 KiB gzip, 0 imports)"]
     CLI -->|"run / chat / inspect / bench"| TERM["Streaming Terminal"]
     CLI -->|"serve (pkg/http + KV prefix reuse)"| OAI["OpenAI SSE API (/v1/chat/completions)"]
     WASM -->|"WebWorker + Cache API (1x RAM)"| WEB["Browser Playground (web/)"]
@@ -121,7 +123,7 @@ Measured head-to-head on **Apple M5 Max** (macOS arm64, Blood `v0.0.22`, `llama.
 | **Sparse `lm_head` (JSON Schema, WASM)** | Qwen2.5-0.5B (151k vocab, V8) | 7.1 tok/s *(unconstrained)* | **10.9 tok/s** (`99.8%` skipped) | **+53.5% faster in browser WASM** | 100% bit-exact · `0` imports |
 | **Speculative `--draft` (Python code gen)** | SmolLM2-1.7B + 135M (`K=3`) | 79.5 tok/s *(standalone)* | **97.5 tok/s** (`81.9%` accept) | **+22.6% faster (`3.4` tok/pass)** | 100% byte-identical · `0` allocs |
 
-### Freestanding WebAssembly (`web/llama.wasm` — `143.4 KiB` gzip-9, `0` Host Imports)
+### Freestanding WebAssembly (`web/llama.wasm` — `143.5 KiB` gzip-9, `0` Host Imports)
 
 | Model & Quant | Streaming Load (`ll_buf_*`) | Peak Linear RAM | V8 Prefill | V8 Decode | Host Imports |
 |---|---:|---:|---:|---:|---:|
@@ -175,7 +177,7 @@ blood build llama.cli.main --lto thin --opt 3 -o target/llama-blood
 
 ### Browser WebAssembly Playground
 
-Serve [web/index.html](web/index.html) locally (one-click `SmolLM2-135M`, `Qwen2.5-0.5B`, and `Qwen3-0.6B` loaders with streaming 1x-RAM `ll_buf_*` + Cache API, drag-and-drop any `.gguf`, live JSON Schema & Regex constrained decoding):
+The site is the playground. It opens with a 344 KB `stories260K` already running in [web/llama.wasm](web/llama.wasm), replays a recorded sparse `lm_head` run and a recorded speculative run, and ends at a full chat: one-click `SmolLM2-135M`, `Qwen2.5-0.5B` and `Qwen3-0.6B`, any `.gguf` you drop on it, and live JSON Schema and regex decoding. Serve [web/index.html](web/index.html) locally:
 
 ```sh
 python3 -m http.server -d web 8000
@@ -205,7 +207,7 @@ See [AGENTS.md](AGENTS.md) for the full code-enforced engineering constitution. 
 ./scripts/gate.sh
 ```
 
-This runs `blood check`, `blood lint core/ cli/ wasm/` (`{"lexicon": true}`, 0 findings), `blood lint --dead`, all native unit + `pkg/verify` differential + `@budget(max_heap_allocs: 0)` + doc-drift tests, and the V8 `web/smoke_test.mjs` zero-import WebAssembly harness.
+This runs `blood check`, `blood lint core/ cli/ wasm/` (`{"lexicon": true}`, 0 findings), `blood lint --dead`, all native unit + `pkg/verify` differential + `@budget(max_heap_allocs: 0)` + doc-drift tests, the V8 `web/smoke_test.mjs` zero-import WebAssembly harness, and `node studio/check.mjs` to verify site-to-engine sync.
 
 ## License
 

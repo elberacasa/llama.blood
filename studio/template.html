@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama.blood: type 0 negative</title>
+<meta name="description" content="A GGUF language model engine in pure Blood. Zero unsafe, zero host imports, zero allocations per token. It runs on your CPU, and a small model is already running in this page.">
+<meta name="theme-color" content="#d8102f">
+<link rel="canonical" href="https://elberacasa.github.io/llama.blood/">
+<link rel="icon" href="./icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://elberacasa.github.io/llama.blood/">
+<meta property="og:title" content="llama.blood: type 0 negative">
+<meta property="og:description" content="A language model engine with nothing in it to reject. 0 unsafe, 0 host imports, 0 allocations per token.">
+<meta property="og:image" content="https://elberacasa.github.io/llama.blood/card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A blood bag label reading: llama.blood, 0 negative.">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="./fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="./fonts/openmono-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="./style.css">
+<script type="module" src="./js/main.js"></script>
+</head>
+<body>
+<a class="skip" href="#bedside">Skip to the playground</a>
+
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <symbol id="wordmark" viewBox="{{WORDMARK_BOX}}"><path fill="currentColor" fill-rule="evenodd" d="{{LLAMA}}{{LETTERS}}"/><path class="dot" d="{{DOT}}"/></symbol>
+  <symbol id="llama" viewBox="-170 -910 390 920"><path fill="currentColor" fill-rule="evenodd" d="{{LLAMA}}"/></symbol>
+  <symbol id="drop" viewBox="0 0 24 32"><path fill="currentColor" d="M12 0 21.6 15.5A11.2 11.2 0 1 1 2.4 15.5Z"/></symbol>
+  <symbol id="clump" viewBox="0 0 26 26"><g fill="currentColor"><circle cx="9" cy="7.5" r="3.4"/><circle cx="14.5" cy="6" r="2.1"/><circle cx="18.6" cy="9.8" r="3"/><circle cx="6" cy="13.4" r="2.4"/><circle cx="12.4" cy="13" r="3.7"/><circle cx="20.2" cy="15.8" r="2"/><circle cx="8.2" cy="19" r="2.9"/><circle cx="15.6" cy="19.6" r="3.2"/><circle cx="12" cy="23" r="1.3"/><circle cx="21" cy="20.4" r="1.1"/><circle cx="3.6" cy="9.4" r="1.2"/></g></symbol>
+</svg>
+
+<header class="bag" id="top">
+  <canvas class="fluid" id="fluid" aria-hidden="true"></canvas>
+  <div class="weld" aria-hidden="true"></div>
+  <nav class="nav" aria-label="Page">
+    <a class="nav-mark" href="#top" aria-label="llama.blood, top of page"><svg aria-hidden="true"><use href="#llama"/></svg></a>
+    <a href="#spin">centrifuge</a><a href="#crossmatch">cross-match</a><a href="#source">source</a><a href="#lab">lab report</a>
+    <span class="nav-end">
+      <button type="button" id="sound" class="nav-btn" aria-pressed="false">sound off</button>
+      <a class="nav-cta" href="#bedside">run a model</a>
+    </span>
+  </nav>
+
+  <div class="label" id="label">
+    <div class="q q-id">
+      <svg class="barcode" data-code="LLAMA.BLOOD 0-NEG" aria-hidden="true"></svg>
+      <p class="din" aria-hidden="true"><span>W0022 26 <b id="din-raw">378268</b> 00</span><span id="din-state">collected in pure blood v0.0.22</span></p>
+      <h1><svg role="img" aria-label="llama.blood"><use href="#wordmark"/></svg></h1>
+      <p class="lead">A language model engine with nothing in it to reject. It runs GGUF models on your CPU, and it is running one <a href="#drip">in this tab</a> right now.</p>
+    </div>
+    <div class="q q-type">
+      <p class="abo" aria-label="Type zero negative"><span class="zero" aria-hidden="true">0</span><span class="rh" aria-hidden="true">negative</span></p>
+      <dl class="zeros">
+        <div><dt>unsafe</dt><dd>0</dd></div>
+        <div><dt>host imports</dt><dd id="z-imports">0</dd></div>
+        <div><dt>allocations per token</dt><dd>0</dd></div>
+        <div><dt>c ffi in the core</dt><dd>0</dd></div>
+      </dl>
+      <p class="donor"><b>universal donor.</b> fits any host that can run <code>new WebAssembly.Instance(mod, {})</code></p>
+    </div>
+    <div class="q q-route">
+      <div class="tabs" role="tablist" aria-label="Route of administration">
+        <button role="tab" id="t-agent" aria-controls="p-route" aria-selected="true" data-route="agent">by agent</button>
+        <button role="tab" id="t-terminal" aria-controls="p-route" aria-selected="false" tabindex="-1" data-route="terminal">by terminal</button>
+        <button role="tab" id="t-tab" aria-controls="p-route" aria-selected="false" tabindex="-1" data-route="tab">by tab</button>
+      </div>
+      <div class="route" id="p-route" role="tabpanel" aria-labelledby="t-agent"><pre id="route-text">Set up llama.blood from https://github.com/elberacasa/llama.blood
+Read AGENTS.md and README.md, install Blood v0.0.22, build
+target/llama-blood, then run a small GGUF with --stats and
+show me decode_allocs.</pre><button type="button" class="copy" id="route-copy">copy</button></div>
+    </div>
+    <div class="q q-live">
+      <p class="live" id="live" aria-hidden="true"><span class="live-seed"></span><span class="live-text"></span><i class="caret"></i></p>
+      <p class="live-foot"><svg aria-hidden="true"><use href="#drop"/></svg><span id="live-foot">waking up a 344 KB model</span></p>
+    </div>
+    <p class="caution"><b>caution</b> CPU and WebAssembly only, no GPU yet. Blood itself is pre-alpha.</p>
+  </div>
+  <svg class="ports" viewBox="0 0 220 74" aria-hidden="true"><path class="port" d="M46 0V34a8 8 0 0 0 16 0V0M158 0V34a8 8 0 0 0 16 0V0"/><path class="port port-fill" d="M96 0h28v40l-6 8v26h-16V48l-6-8Z"/></svg>
+</header>
+
+<main>
+<svg class="line" id="line" aria-hidden="true"><path class="line-tube"/><path class="line-bore"/><path class="line-blood"/><g class="line-drops"></g></svg>
+
+<section class="band drip" id="drip">
+  <div class="head">
+    <h2>it started before you did.</h2>
+    <p>A real language model came with this page: 260 thousand parameters, 344 KB. <span id="boot-line">Your browser compiled the engine and loaded the model in a few milliseconds.</span> It finishes a whole story faster than you can blink, so we let the words out one drop at a time.</p>
+  </div>
+  <div class="story">
+    <form id="story-form" class="opening">
+      <label for="opening">start it yourself</label>
+      <span class="opening-row"><input id="opening" type="text" maxlength="110" autocomplete="off" spellcheck="false" value="Once upon a time, there was a llama named Rosa."><button type="submit">drip</button></span>
+    </form>
+    <p class="story-text" id="story" aria-live="off"></p>
+  </div>
+  <div class="stand">
+    <canvas id="chamber" aria-hidden="true"></canvas>
+    <label class="clamp"><span class="clamp-name">roller clamp</span>
+      <input type="range" id="clamp" min="0" max="100" value="47" aria-describedby="clamp-out">
+      <output id="clamp-out">12 tokens a second</output></label>
+  </div>
+  <figure class="ecg">
+    <canvas id="ecg" role="img" aria-label="Two traces. Tokens beat once each. Memory growth stays flat at zero bytes."></canvas>
+    <figcaption>
+      <span><b id="ecg-tps">0</b> tok/s, engine speed</span>
+      <span><b id="ecg-ms">0</b> ms for the whole story</span>
+      <span><b id="ecg-heap">+0 B</b> wasm memory since the first token</span>
+      <span class="ecg-note">flatline. here, that is the good outcome.</span>
+    </figcaption>
+  </figure>
+</section>
+
+<section class="band spin" id="spin">
+  <div class="head">
+    <h2>spin it down.</h2>
+    <p>For every token, a language model scores its whole vocabulary. Qwen2.5 has 151,936 rows, and each dot below is one of them. Ask for JSON and nearly all of those rows are illegal, so llama.blood throws them out <em>before</em> doing the arithmetic.</p>
+  </div>
+  <div class="wall" id="wall">
+    <canvas id="cells" role="img" aria-label="A field of 151,936 dots, one per vocabulary row. Under a JSON Schema only a few remain."></canvas>
+    <div class="cell-tags" id="cell-tags" aria-hidden="true"></div>
+    <div class="cell-tip" id="cell-tip" hidden></div>
+  </div>
+  <div class="spin-panel">
+    <p class="spin-count"><b id="spin-n">151,936</b><span id="spin-of">rows to score</span></p>
+    <div class="spin-out">
+      <pre id="spin-json" aria-label="JSON written by the model, one token at a time"></pre>
+      <div class="spin-ctl"><button type="button" id="spin-play">spin</button><input type="range" id="spin-scrub" min="0" max="53" value="0" aria-label="Decode step"></div>
+      <p class="fine">Recorded from Qwen2.5-0.5B in this page's own llama.wasm. At all 53 steps the legal rows were checked against the engine's count. <a href="#bedside">Run it live</a>.</p>
+    </div>
+    <dl class="receipts">
+      <div><dt>Qwen2.5-0.5B in wasm</dt><dd><s>7.1</s> 10.9 <small>tok/s</small></dd></div>
+      <div><dt>Llama-3.2-1B on cpu</dt><dd><s>122.9</s> 138.5 <small>tok/s</small></dd></div>
+      <p>Obeying a schema is faster than having no rules.</p>
+    </dl>
+  </div>
+</section>
+
+<section class="band crossmatch" id="crossmatch">
+  <div class="head">
+    <h2>cross-match first.</h2>
+    <p>A small donor model guesses three tokens. The big patient model tests all three in one pass. A smooth well is a match. A clumped well is a reaction: rewind, take the patient's own token, carry on.</p>
+  </div>
+  <div class="plate-wrap">
+    <div class="plate" id="plate" role="list" aria-label="37 rounds of draft and verify"></div>
+    <div class="plate-read" id="plate-read" aria-live="off"></div>
+  </div>
+  <div class="lanes">
+    <figure class="lane"><figcaption><b>1.7B alone</b><span id="lane-a-n">0 passes</span></figcaption><pre id="lane-a"></pre></figure>
+    <figure class="lane lane-spec"><figcaption><b>1.7B with a 135M donor</b><span id="lane-b-n">0 passes</span></figcaption><pre id="lane-b"></pre></figure>
+  </div>
+  <div class="cross-foot">
+    <button type="button" id="cross-play">run it again</button>
+    <p class="fine">Every well is a real proposal from one recorded run: SmolLM2-1.7B with SmolLM2-135M, three guesses a round, 91 of 111 accepted. Both lanes play at one sixth speed, paced from the README receipts of 79.5 and 97.5 tok/s. The two outputs were compared byte for byte, and they are the same file.</p>
+  </div>
+</section>
+
+<section class="band source" id="source">
+  <div class="source-side">
+    <h2>read the whole thing.</h2>
+    <p>This is the transformer. All of it: Llama, Qwen and Mistral, attention, feed-forward, the lot. It is 128 lines, and a test fails if it ever passes 200.</p>
+    <svg class="heart" id="heart" viewBox="0 0 420 330" role="img" aria-label="One token circulating through the layers of the model"></svg>
+    <p class="organ" id="organ" aria-live="off"></p>
+    <p class="read-n"><b id="read-n">1</b> of 128 lines</p>
+  </div>
+  <pre class="code" id="code" tabindex="0" aria-label="core/transformer.blood"></pre>
+  <p class="source-end">that was all of it. <a href="https://github.com/elberacasa/llama.blood/blob/main/core/transformer.blood">core/transformer.blood</a></p>
+</section>
+
+<section class="band lab" id="lab">
+  <div class="head">
+    <h2>slower than llama.cpp. mostly.</h2>
+    <p>Five low flags and one high. We left them on the report, because an engine with no unsafe code, no BLAS and no C should have to show its numbers next to the best one there is.</p>
+  </div>
+  <div class="report">
+    <div class="report-top">
+      <p><span>specimen</span>llama.blood, built with Blood v0.0.22</p>
+      <p><span>host</span>Apple M5 Max, macOS arm64, 12 threads</p>
+      <p><span>reference</span>llama.cpp, CPU only (<code>-ngl 0</code>)</p>
+      <svg class="barcode" data-code="PP128 TG128" aria-hidden="true"></svg>
+    </div>
+    <div class="scroll"><table>
+      <caption>writing speed, tokens per second (tg128)</caption>
+      <thead><tr><th scope="col">test</th><th scope="col" class="num">result</th><th scope="col">flag</th><th scope="col" class="num">reference</th><th scope="col" class="gauge-h">against the reference</th></tr></thead>
+      <tbody id="lab-decode"></tbody>
+    </table></div>
+    <div class="scroll"><table class="lab-2">
+      <caption>other panels</caption>
+      <thead><tr><th scope="col">test</th><th scope="col" class="num">reading, tok/s (pp128)</th><th scope="col" class="num">model load (mmap)</th><th scope="col" class="num">allocations while decoding</th></tr></thead>
+      <tbody id="lab-prefill"></tbody>
+    </table></div>
+    <div class="scroll"><table class="lab-2">
+      <caption>in the browser (V8, one core)</caption>
+      <thead><tr><th scope="col">test</th><th scope="col" class="num">reading</th><th scope="col" class="num">writing</th><th scope="col" class="num">peak wasm memory</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">SmolLM2-135M Q8_0</th><td class="num">58.0</td><td class="num">34.6</td><td class="num">191 MiB</td></tr>
+        <tr><th scope="row">Qwen2.5-0.5B Q4_K_M</th><td class="num">19.6</td><td class="num">7.1</td><td class="num">411 MiB</td></tr>
+        <tr><th scope="row">Qwen2.5-0.5B Q4_K_M, JSON Schema</th><td class="num"></td><td class="num">10.9</td><td class="num">411 MiB</td></tr>
+      </tbody>
+    </table></div>
+    <p class="report-note"><b>H</b> is SmolLM2-1.7B with its 135M donor. The reference ran without a draft model, so that row shows what the donor buys, not a like-for-like win. Reproduce the report with <code>./scripts/demo.sh</code> and <code>bench/run_bench.sh</code>.</p>
+  </div>
+</section>
+
+<section class="band bedside" id="bedside">
+  <div class="bed-head">
+    <h2>the bedside.</h2>
+    <p>Hang a bag and talk to it. The weights go from Hugging Face or your disk into this tab, and nothing you type leaves it.</p>
+  </div>
+  <div class="rack" id="rack" role="group" aria-label="Models"></div>
+  <div class="monitor">
+    <div class="vitals">
+      <p><span>writing</span><b id="v-decode">0</b><small>tok/s</small></p>
+      <p><span>reading</span><b id="v-prefill">0</b><small>tok/s</small></p>
+      <p><span>rows skipped</span><b id="v-sparse">0</b><small>%</small></p>
+      <p><span>memory of this chat</span><b id="v-kv">0</b><small id="v-ctx">of 0 tokens</small></p>
+      <canvas id="v-trace" aria-hidden="true"></canvas>
+    </div>
+    <div class="chat">
+      <div class="chat-log" id="log" role="log" aria-label="Conversation"></div>
+      <form class="composer" id="composer">
+        <textarea id="prompt" rows="1" aria-label="Message" placeholder="Hang a bag to begin" disabled></textarea>
+        <button id="send" type="submit" disabled>send</button>
+      </form>
+      <div class="chat-foot"><span id="bed-status" role="status">starting the engine</span><span class="chat-acts"><button type="button" id="replay" disabled>replay</button><button type="button" id="reset" disabled>clear chat</button></span></div>
+    </div>
+    <div class="orders">
+      <div class="tabs tabs-dark" role="tablist" aria-label="Output rules">
+        <button role="tab" data-mode="free" aria-selected="true" aria-controls="order-free" id="m-free">free text</button>
+        <button role="tab" data-mode="json" aria-selected="false" tabindex="-1" aria-controls="order-json" id="m-json">json schema</button>
+        <button role="tab" data-mode="regex" aria-selected="false" tabindex="-1" aria-controls="order-regex" id="m-regex">regex</button>
+      </div>
+      <div id="order-free" role="tabpanel" aria-labelledby="m-free"><p class="order-note">No rules. The model scores its whole vocabulary for every token.</p></div>
+      <div id="order-json" role="tabpanel" aria-labelledby="m-json" hidden>
+        <div class="chips" id="json-chips"></div>
+        <textarea id="schema" class="code-in" spellcheck="false" aria-label="JSON Schema"></textarea>
+        <p class="order-note">The schema fixes the shape. The facts are still up to the model.</p>
+        <p class="order-foot"><span id="json-status">ready</span><button type="button" id="json-fill">use its example prompt</button></p>
+      </div>
+      <div id="order-regex" role="tabpanel" aria-labelledby="m-regex" hidden>
+        <div class="chips" id="regex-chips"></div>
+        <input id="regex" class="code-in" spellcheck="false" aria-label="Regular expression">
+        <p class="order-foot"><span id="regex-status">ready</span><button type="button" id="regex-fill">use its example prompt</button></p>
+      </div>
+      <details class="dose"><summary>dosage</summary>
+        <div class="dials" id="dials"></div>
+        <p class="dial"><label for="seed">seed</label><span class="seed"><input id="seed" type="number" min="0" step="1" value="42"><button type="button" id="seed-rand">random</button></span></p>
+        <p class="dial"><label for="ctx">context</label><select id="ctx"><option>512</option><option>1024</option><option selected>2048</option><option>4096</option></select></p>
+        <p class="dial dial-sys"><label for="system">system prompt</label><textarea id="system" rows="3">You are a concise, accurate engineering assistant.</textarea></p>
+        <p class="order-foot"><button type="button" id="dose-reset">restore defaults</button><button type="button" id="cache-clear">delete stored models</button><button type="button" id="unload" disabled>take the bag down</button></p>
+      </details>
+    </div>
+  </div>
+  <input type="file" id="file" accept=".gguf" hidden>
+</section>
+
+<section class="band leaflet" id="scope">
+  <h2>contraindications</h2>
+  <div class="leaflet-cols">
+    <div><h3>Do not use if you need</h3><ul><li>a GPU. No Metal, CUDA or WebGPU yet.</li><li>mixture-of-experts, Gemma, Phi or vision models.</li><li>Q2_K, Q3_K or IQ quants.</li><li>many users on one server. <code>serve</code> has a single slot.</li><li>production. Blood is pre-alpha at v0.0.22, and so are we.</li></ul></div>
+    <div><h3>Indicated for</h3><ul><li>Llama 2, 3 and 3.2, Qwen2, Qwen2.5, Qwen3, SmolLM2, Mistral.</li><li>Nine types: F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K.</li><li>JSON Schema and regex output that cannot be malformed.</li><li>Draft models that speed up a big one without changing a byte.</li><li>An OpenAI-style server on your own machine.</li></ul></div>
+    <div><h3>Side effects</h3><ul><li>Reading a transformer in one sitting.</li><li>Opening the network tab to check. <span id="net-proof">This page has only talked to its own server.</span></li></ul></div>
+  </div>
+</section>
+
+<section class="give" id="give">
+  <svg class="give-llama" aria-hidden="true"><use href="#llama"/></svg>
+  <div class="give-in">
+    <h2>give blood.</h2>
+    <p>One star. It takes a second and you keep all of yours.</p>
+    <p class="give-acts"><a class="give-star" href="https://github.com/elberacasa/llama.blood">star llama.blood</a><button type="button" id="give-copy">copy the agent prompt</button></p>
+  </div>
+  <footer>
+    <p>MIT. Written in <a href="https://github.com/anomalyco/blood">Blood</a>. The page model is <a href="https://huggingface.co/karpathy/tinyllamas">stories260K</a> by Andrej Karpathy (MIT). Vocabulary from <a href="https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF">Qwen2.5</a> (Apache-2.0). Set in Archivo and OpenMono (OFL).</p>
+    <p><a href="https://github.com/elberacasa/llama.blood/blob/main/README.md">readme</a> <a href="https://github.com/elberacasa/llama.blood/blob/main/AGENTS.md">engineering rules</a> <a href="./llms.txt">llms.txt</a> <a href="#top">top</a></p>
+  </footer>
+</section>
+
+</main>
+
+<div class="drop-here" id="drop-here" hidden><p>drop the .gguf<small>it stays on this machine</small></p></div>
+</body>
+</html>

@@ -21,7 +21,7 @@ fi
 if [ "${1:-}" = "--build-wasm" ]; then
     CC_WASM=${BLOOD_CC:-/opt/homebrew/opt/llvm/bin/clang}
     LD_WASM=${BLOOD_WASM_LD:-/opt/homebrew/opt/lld/bin/wasm-ld}
-    echo "==> [0/5] Building freestanding wasm32-unknown-unknown -> web/llama.wasm"
+    echo "==> [0/6] Building freestanding wasm32-unknown-unknown -> web/llama.wasm"
     BLOOD_CC="$CC_WASM" BLOOD_WASM_LD="$LD_WASM" "$BLOOD_BIN" \
         build llama.wasm.root --emit cdylib --target wasm32-unknown-unknown --opt z -o web/llama.wasm
     if command -v wasm-opt >/dev/null 2>&1; then
@@ -35,10 +35,10 @@ if [ "${1:-}" = "--build-wasm" ]; then
     echo "    web/llama.wasm: ${raw_bytes} B raw, ${gz_bytes} B gzip-9"
 fi
 
-echo "==> [1/5] blood check (core, cli, wasm)"
+echo "==> [1/6] blood check (core, cli, wasm)"
 "$BLOOD_BIN" check
 
-echo "==> [2/5] blood lint core/ cli/ wasm/ (lexicon=true, 0 findings required)"
+echo "==> [2/6] blood lint core/ cli/ wasm/ (lexicon=true, 0 findings required)"
 lint_out=$("$BLOOD_BIN" lint core/ cli/ wasm/ 2>&1)
 echo "$lint_out"
 case "$lint_out" in
@@ -49,7 +49,7 @@ case "$lint_out" in
         ;;
 esac
 
-echo "==> [3/5] blood lint --dead audit (zero unreachable private helpers)"
+echo "==> [3/6] blood lint --dead audit (zero unreachable private helpers)"
 dead_priv=$("$BLOOD_BIN" lint --dead --entry llama.cli.main --entry llama.wasm.root core/ cli/ wasm/ 2>&1 \
     | grep -E '^\s+llama\.' \
     | grep -v -E 'llama\.core\.(GrammarEngine\.is_terminated|needs_q8_act|Tokenizer\.(vocab_size|decode))' || true)
@@ -60,10 +60,13 @@ if [ -n "$dead_priv" ]; then
 fi
 echo "    ok: 0 unexpected dead definitions"
 
-echo "==> [4/5] blood test core/ cli/ --engine native (verify + zero-alloc + drift invariants)"
+echo "==> [4/6] blood test core/ cli/ --engine native (verify + zero-alloc + drift invariants)"
 "$BLOOD_BIN" test core/ cli/ --engine native
 
-echo "==> [5/5] V8 WebAssembly zero-import & constrained-decoding smoke test"
+echo "==> [5/6] V8 WebAssembly zero-import & constrained-decoding smoke test"
 node web/smoke_test.mjs
+
+echo "==> [6/6] Site-to-engine drift check (web/ vs core/ vs README.md vs wasm)"
+node studio/check.mjs
 
 echo "ALL GATES PASSED"

@@ -1,0 +1,43 @@
+--- a/core/speculative.blood
++++ b/core/speculative.blood
+@@ -39,7 +39,7 @@
+     priv verify_gemm: Vec<f32>,
+     priv verify_logits: Vec<f32>,
+     priv draft_probs: Vec<f32>,
+-    priv draft_ids: [u32; 8],
++    pub draft_ids: [u32; 8],
+     priv verify_ids: [u32; 8],
+ }
+ 
+--- a/cli/main.blood
++++ b/cli/main.blood
+@@ -907,11 +907,29 @@
+ 
+     while generated < opts.max_tokens {
+         let rem = opts.max_tokens - generated
++        let p0 = spec.proposed_tokens
++        let k0 = spec.accepted_tokens
+         let a0 = std.perf.heap_allocs()
+         let round = spec.step_round(target_data, draft_data, rem, mut out_ids) catch {
+             e => fail Error { message: format_core_error(e) }
+         }
+         decode_allocs += std.perf.heap_allocs() - a0
++        let trace = "@@ {\"proposed\":${spec.proposed_tokens - p0},\"accepted\":${spec.accepted_tokens - k0},\"draft\":["
++        for i in 0..(spec.proposed_tokens - p0) {
++            decode_buf.clear()
++            spec.target.tokenizer.decode_token_bytes(spec.draft_ids[i], true, mut decode_buf)
++            if i > 0 { trace.push(",") }
++            trace.push(std.json.encode(std.text.from_utf8_lossy(decode_buf.view_of())))
++        }
++        trace.push("],\"emitted\":[")
++        for i in 0..round.emitted {
++            decode_buf.clear()
++            spec.target.tokenizer.decode_token_bytes(out_ids[i], true, mut decode_buf)
++            if i > 0 { trace.push(",") }
++            trace.push(std.json.encode(std.text.from_utf8_lossy(decode_buf.view_of())))
++        }
++        trace.push("]}")
++        std.sys.Stdio.eprintln(trace)
+ 
+         for i in 0..round.emitted {
+             generated += 1

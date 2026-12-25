@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<!-- The social card, 1200x630. Rendered to web/card.png by studio/stills.mjs. -->
+<html><head><meta charset="utf-8"><style>
+@font-face { font-family: Archivo; src: url(../web/fonts/archivo.woff2); font-weight: 100 900; font-stretch: 62% 125% }
+@font-face { font-family: OpenMono; src: url(../web/fonts/openmono-400.woff2); font-weight: 400 }
+@font-face { font-family: OpenMono; src: url(../web/fonts/openmono-700.woff2); font-weight: 700 }
+* { box-sizing: border-box; margin: 0 }
+body { width: 1200px; height: 630px; overflow: hidden; background: #d8102f; color: #120a0c; font-family: Archivo; position: relative }
+canvas { position: absolute; inset: 0 }
+.label { position: absolute; left: 44px; right: 44px; top: 74px; bottom: 40px; background: #fff; border-radius: 12px; display: grid; grid-template-columns: 600px 1fr; box-shadow: 0 3px 0 #7a081b, 0 18px 34px -12px #2f020ccc }
+.id { border-right: 2px solid; padding: 30px 34px 26px; display: flex; flex-direction: column; justify-content: space-between }
+.id svg.mark { width: 100%; display: block }
+.id p { font-size: 34px; line-height: 1.18; font-weight: 600; letter-spacing: -.012em }
+.din { display: flex; justify-content: space-between; align-items: end; font: 400 20px/1.2 OpenMono }
+.barcode { height: 50px }
+.type { padding: 24px 30px 26px; display: flex; flex-direction: column; justify-content: space-between }
+.abo { position: relative; height: 334px }
+.zero { position: absolute; left: -12px; top: -76px; font-weight: 900; font-stretch: 84%; font-size: 470px; line-height: 1; color: #fff; -webkit-text-stroke: 11px #120a0c; paint-order: stroke fill; letter-spacing: -.05em }
+.rh { position: absolute; right: 0; bottom: 0; background: #120a0c; color: #fff; font-weight: 900; font-stretch: 62%; font-size: 84px; line-height: 1; padding: 4px 18px 16px; letter-spacing: -.01em }
+dl { display: grid; grid-template-columns: 1fr 1fr; gap: 0 26px }
+dl div { display: flex; justify-content: space-between; border-top: 2px solid; padding: 7px 0 6px; font-size: 21px; font-weight: 700 }
+dd { font: 700 24px/1.1 OpenMono }
+</style></head><body>
+<canvas id="c" width="1200" height="630"></canvas>
+<div class="label">
+  <div class="id">
+    <div class="din"><svg class="barcode"></svg><span>378,268 bytes</span></div>
+    <svg class="mark" viewBox="{{WORDMARK_BOX}}"><path fill="#120a0c" fill-rule="evenodd" d="{{LLAMA}}{{LETTERS}}"/><path fill="#d8102f" d="{{DOT}}"/></svg>
+    <p>A language model engine with nothing in it to reject.</p>
+  </div>
+  <div class="type">
+    <div class="abo"><span class="zero">0</span><span class="rh">negative</span></div>
+    <dl><div><dt>unsafe</dt><dd>0</dd></div><div><dt>host imports</dt><dd>0</dd></div><div><dt>allocs per token</dt><dd>0</dd></div><div><dt>c in the core</dt><dd>0</dd></div></dl>
+  </div>
+</div>
+<script type="module">
+import { barcode } from '../web/js/lib.js';
+import { halftone } from './halftone.js';
+const b = document.querySelector('.barcode'); barcode(b, 'LLAMA.BLOOD 0-NEG'); b.style.width = '360px';
+halftone(document.getElementById('c').getContext('2d'), 1200, 630, 0.9, 58, 6);
+await document.fonts.ready; document.title = 'ready';
+</script></body></html>

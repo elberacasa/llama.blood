@@ -1,0 +1,21 @@
+$ ./scripts/demo.sh
+llama.blood bench — Smollm2 135M 8k Lc100K Mix1 Ep2
+compute       : parallel (12 threads)
+load_ms       : 6.6 ms
+prefill       : 128 tok in 109.1 ms (1173.2 tok/s)
+decode        : 128 tok in 473.4 ms (270.4 tok/s)
+decode_allocs : 0 (zero-alloc verified)
+llama.blood bench — Qwen2.5 0.5B Instruct
+compute       : parallel (12 threads)
+load_ms       : 15.0 ms
+prefill       : 128 tok in 186.3 ms (687.2 tok/s)
+decode        : 128 tok in 801.1 ms (159.8 tok/s)
+decode_allocs : 0 (zero-alloc verified)
+llama.blood bench — Llama 3.2 1B Instruct
+compute       : parallel (12 threads)
+load_ms       : 21.1 ms
+prefill       : 128 tok in 399.4 ms (320.5 tok/s)
+decode        : 128 tok in 1269.3 ms (100.8 tok/s)
+decode_allocs : 0 (zero-alloc verified)
+Verified: 100% BYTE-FOR-BYTE IDENTICAL output
+(0 decode heap allocations)!

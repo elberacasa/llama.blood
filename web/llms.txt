@@ -1,0 +1,33 @@
+# llama.blood
+
+> A GGUF language model inference engine written in Blood (v0.0.22). Zero `unsafe`, zero host
+> imports in WebAssembly, zero heap allocations per decoded token. CPU and WebAssembly only.
+
+## Set it up
+
+- Source: https://github.com/elberacasa/llama.blood (MIT)
+- Read AGENTS.md first: it holds the package boundaries and the laws the tests enforce.
+- Check: `./scripts/gate.sh` runs type/ownership check, strict lexicon lint, dead-code audit, native tests (`@budget` + differential + drift), V8 zero-import WASM smoke test, and `node studio/check.mjs` (`--build-wasm` rebuilds `web/llama.wasm`).
+- Receipts: `./scripts/demo.sh`, and `bench/run_bench.sh` to compare with llama.cpp.
+
+## What it does
+
+- Models: Llama 2, 3 and 3.2, Qwen2, Qwen2.5, Qwen3, SmolLM2, Mistral.
+- Tensor types: F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K.
+- Output held to a JSON Schema or a regular expression, scoring only the legal vocabulary rows.
+- Speculative decoding with a small draft model. Greedy output does not change by a byte.
+- Commands: `inspect`, `run`, `chat`, `bench`, `serve` (an OpenAI-style API, one slot).
+
+## What it does not do
+
+- No GPU: no Metal, CUDA or WebGPU.
+- No mixture-of-experts, Gemma, Phi or vision models. No Q2_K, Q3_K or IQ types.
+- Decode is slower than llama.cpp on the same CPU. The README has every number.
+- Not for production. Blood is pre-alpha.
+
+## Files
+
+- core/: the engine. No I/O, no FFI, no capabilities. core/transformer.blood is the whole model.
+- cli/: the native command line and server.
+- wasm/: exports for wasm32-unknown-unknown. The module has no imports.
+- web/: this site. web/worker.js runs the engine in a worker, and nothing typed there is sent anywhere.
